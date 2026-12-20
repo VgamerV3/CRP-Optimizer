@@ -470,12 +470,12 @@ fn detect_gpu_adapters() -> Vec<GpuAdapter> {
                 }
 
                 let driver_version: String = sub
-                    .get_value("DriverVersion")
+                    .get_value::<String, _>("DriverVersion")
                     .unwrap_or_default()
                     .trim()
                     .to_string();
                 let driver_date: String = sub
-                    .get_value("DriverDate")
+                    .get_value::<String, _>("DriverDate")
                     .unwrap_or_default()
                     .trim()
                     .to_string();
