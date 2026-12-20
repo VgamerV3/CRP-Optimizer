@@ -2,7 +2,7 @@
 ; Copyright (c) 2026 Cartier RP / VgamerV3
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 
 [Setup]
@@ -57,4 +57,4 @@ Name: "{group}\{cm:UninstallProgram,CRP-Optimizer}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\CRP-Optimizer"; Filename: "{app}\crp-optimizer.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\crp-optimizer.exe"; Description: "{cm:LaunchProgram,CRP-Optimizer}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\crp-optimizer.exe"; Description: "{cm:LaunchProgram,CRP-Optimizer}"; Flags: nowait postinstall skipifsilent runascurrentuser
