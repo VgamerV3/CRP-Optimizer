@@ -1,0 +1,84 @@
+# CRP-Optimizer
+
+Aplicație nativă Windows 10/11 (scrisă în Rust) cu installer dedicat pentru optimizarea PC-ului și configurarea automată a clientului Minecraft (Java 25, Fabric 26.3, 20 de moduri verificate de performanță) pentru jucătorii **Cartier RP**.
+
+Codul sursă este publicat în regim **Source-Available View-Only** pentru transparență completă, astfel încât orice jucător să poată verifica exact ce face aplicația, ce chei de registru sunt modificate și cum sunt păstrate backup-urile locale.
+
+## Descărcare și Instalare (Windows 10/11 x64)
+
+Descarcă installer-ul oficial direct din pagina de [Releases](https://github.com/VgamerV3/CRP-Optimizer/releases/latest):
+
+- `CRP-Optimizer-Setup-windows-x64.exe` (installer nativ Windows x64, cu scurtături Start Menu & Desktop și dezinstalare curată din Windows Settings)
+- `SHA256SUMS.txt` (pentru verificarea integrității fișierului descărcat)
+
+### Verificare SHA-256 în PowerShell (opțional)
+
+```powershell
+Get-FileHash .\CRP-Optimizer-Setup-windows-x64.exe -Algorithm SHA256
+```
+
+Compară rezultatul cu suma din `SHA256SUMS.txt`.
+
+### English Quick Install
+
+Download `CRP-Optimizer-Setup-windows-x64.exe` and `SHA256SUMS.txt` from [Latest Release](https://github.com/VgamerV3/CRP-Optimizer/releases/latest), verify the SHA-256 hash if desired, run the installer, accept the AS-IS terms and license agreement, sign in with your Cartier RP website account, complete the mandatory 6-step first-run tour, and click **"Configurează tot automat (Recomandat)"** on `1. Acasă & Pași`.
+
+## Acces, Termeni și Ghid Obligatoriu la Prima Utilizare
+
+1. **Acceptare Termeni și Exonerare de Răspundere (AS IS):** atât installer-ul, cât și ecranul inițial al aplicației cer acceptarea explicită a termenilor de utilizare și a clauzei de exonerare de răspundere înainte de a folosi aplicația.
+2. **Autentificare obligatorie cu contul Cartier RP:** optimizările și acțiunile de sistem sunt blocate până te conectezi printr-un singur click cu contul tău de pe `https://web.cartier-rp.com` (redirect local securizat pe `127.0.0.1` + opțiune de rezervă prin cod manual; parola nu este introdusă niciodată în aplicație). Token-ul de sesiune este protejat local cu Windows DPAPI.
+3. **Prezentare ghidată obligatorie în 6 pași:** la prima autentificare, aplicația prezintă în 6 pași scurți și clari regulile de siguranță, diferențele de hardware, backup-urile automate, cum se folosesc optimizările Windows, Minecraft, Game Mode și Curățarea Sigură. Poți relua oricând prezentarea din `6. Cont & Setări`.
+
+## Notă importantă privind rezultatele și răspunderea (AS IS)
+
+Fiecare calculator sau laptop are o combinație diferită de componente (procesor, placă video, memorie RAM, drivere, versiune de Windows și aplicații de fundal). Din acest motiv, **optimizările nu pot garanta 100% rezolvarea tuturor problemelor de FPS, lag sau crash pe orice sistem**.
+
+CRP-Optimizer este oferit strict **"ca atare" (AS IS)**, fără garanții, pe propria răspundere a utilizatorului. Orice modificare este salvată automat cu backup local în `%LOCALAPPDATA%\CRP-Optimizer\backups\state.json`, iar butonul **"Revenire totală la original"** dezactivează Game Mode și readuce toate setările Windows și Minecraft la starea inițială dintr-un singur click. Dezinstalarea aplicației nu șterge folderul de backup-uri al utilizatorului.
+
+## Funcționalități principale
+
+### 1. Configurare Automată Completă (1 Click) & Mod de Joc Rapid
+- Pe ecranul principal `1. Acasă & Pași`, butonul **"Configurează tot automat (Recomandat)"** rulează automat, în fundal, cu bară de progres în 5 pași:
+  1. Creează Punct de Restaurare Windows (dacă nu există deja).
+  2. Aplică doar optimizările Windows sigure și recomandate pentru hardware-ul detectat.
+  3. Instalează **Adoptium Temurin Java 25** (verificat SHA-256), activează accelerarea GPU High-Performance și configurează profilul launcher-ului detectat.
+  4. Instalează **Fabric Loader 0.20.1 (MC 26.3)**, cele 20 de moduri de performanță verificate (inclusiv `crppackoptimizer 1.2.0`) și presetul grafic echilibrat (8-12 chunks).
+  5. Rulează **Curățarea Sigură** pentru jurnale vechi, rapoarte de crash și cache-uri temporare.
+- Direct sub el se află butonul rapid **"Activează Game Mode" / "Dezactivează Game Mode"** pentru utilizare zilnică dintr-un singur click.
+
+### 2. Peste 35 de optimizări Windows 10/11 reversibile (`2. Optimizări Windows`)
+- **Memorie și Stocare:** paginare RAM adaptată sistemului (nu dezactivează niciodată pagefile-ul), SysMain, NTFS `disablelastaccess`.
+- **Grafică și Gaming:** Windows Game Mode, priorități MMCSS, dezactivare GameDVR, latență DXGI, MSI mode opțional (cu avertizare).
+- **Rețea și Latență:** optimizare SMB, dezactivare Dynamic Interrupt Steering, buffere Receive/Transmit suportate de driver.
+- **Interfață, Confidențialitate, Servicii și NVIDIA:** etichete clare de risc (`Sigur`, `Moderat`, `Atenție`), protecție automată pentru ecrane tactile și detectare automată NVIDIA.
+
+### 3. Minecraft, Java 25, Fabric 26.3 și 20 de Moduri Verificate (`3. Minecraft & Moduri`)
+- Detectare automată pentru 13 launcher-e: Official Minecraft Launcher, TLauncher, SKLauncher, Lunar Client, Badlion Client, FastClient, Feather Client, Prism Launcher, MultiMC, Modrinth App, ATLauncher, CurseForge și Mohist / Folder personalizat.
+- Descarcă oficial **Adoptium Temurin Java 25** cu verificare SHA-256, calculează automat RAM-ul optim și motorul GC (G1GC / Generational ZGC).
+- Instalează **Fabric 0.20.1 (MC 26.3)** și 20 de moduri de performanță verificate criptografic (SHA-256 și SHA-512), incluzând `crppackoptimizer 1.2.0`, Sodium, Lithium, FerriteCore și ModernFix. `ImmediatelyFast` și `EntityCulling` sunt excluse permanent pentru stabilitate.
+- Aplică preseturi grafice echilibrate păstrând tastele, sensibilitatea și limba jucătorului. Setările avansate rămân disponibile în secțiunile pliabile **"Opțiuni avansate"**.
+
+### 4. Game Mode cu suport CPU hibrid (`4. Game Mode`)
+- Detectează automat procesoarele hibride Intel (P-core / E-core) prin `GetSystemCpuSetInformation`.
+- Alocă `javaw.exe` (Minecraft) cu prioritate ridicată pe **P-cores** și direcționează aplicațiile de fundal pe **E-cores**.
+- Restaurează automat planul de alimentare, prioritatea și afinitatea CPU la dezactivare sau la închiderea aplicației.
+
+### 5. Curățare Sigură (`5. Curățare Sigură`) și Actualizări Verificate (`6. Cont & Setări`)
+- Curățarea analizează întâi fișierele temporare fără a șterge nimic și nu atinge niciodată `saves/`, conturile, `screenshots/`, `servers.dat`, `options.txt`, `config/`, `mods/` sau `resourcepacks/`.
+- Actualizările din aplicație descarcă `CRP-Optimizer-Setup-windows-x64.exe` și `SHA256SUMS.txt` exclusiv prin HTTPS, verifică strict suma SHA-256 și lansează upgrade-ul automat al installer-ului.
+
+## Cum poți verifica codul sursă (Open-Source Transparency)
+
+- `src/auth.rs`: conectare browser prin loopback `127.0.0.1` + stocare token cu Windows DPAPI.
+- `src/backup.rs`: salvarea automată a valorilor originale și crearea Punctelor de Restaurare Windows.
+- `src/tweaks/`: lista completă și exactă a celor 35+ optimizări reversibile.
+- `src/minecraft/`: descărcare verificată Java 25, Fabric 26.3, 20 de moduri, preseturi echilibrate și curățare sigură.
+- `src/updater.rs`: descărcare HTTPS + verificare strictă SHA-256 a installer-ului de actualizare.
+- `installer/CRP-Optimizer.iss`: scriptul complet Inno Setup 6 pentru build-ul oficial din GitHub Actions.
+
+## Licență
+
+Distribuit sub licența **Cartier RP Source-Available View-Only** cu clauză AS-IS și limitare de răspundere (vezi [LICENSE](LICENSE)).
+
+- Poți inspecta și audita codul sursă în scop de transparență și securitate.
+- Copierea, modificarea, reutilizarea sau redistribuirea codului ori a executabilelor în alte proiecte sau servere sunt interzise fără acord scris prealabil.

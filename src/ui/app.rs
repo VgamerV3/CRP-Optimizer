@@ -1,0 +1,2967 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use egui::{Align, Color32, Layout, Margin, RichText, Rounding, Stroke, TextureHandle, Vec2};
+
+use crate::auth::{
+    clear_session, load_session, poll_device_auth, revoke_auth, save_session, send_telemetry,
+    start_device_auth, AuthError, DeviceAuthStart, LoopbackAuthListener, LoopbackOutcome,
+    PollResult, StoredSession, TelemetryPayload, MANUAL_AUTH_URL,
+};
+use crate::backup::{create_system_restore_point, BackupState};
+use crate::gamemode::{CloseCandidate, GameModeController, GameModeReport};
+use crate::minecraft::cleaner::{
+    execute_clean, format_bytes_human, scan_cleanable, CleanCategory, CleanPreview,
+};
+use crate::minecraft::java::{
+    build_jvm_args, compute_recommended_ram_mb, configure_launcher_java_profile,
+    download_and_install_temurin_25, enable_high_perf_gpu_for_java, find_installed_temurin_25,
+    GcMode,
+};
+use crate::minecraft::launchers::{detect_launchers, DetectedLauncher, EnvRoots};
+use crate::minecraft::mods::{
+    curated_mods_for_system, install_curated_mods, install_fabric_loader_profile, CuratedMod,
+    TARGET_FABRIC_LOADER, TARGET_MC_VERSION,
+};
+use crate::minecraft::presets::{apply_minecraft_presets, restore_minecraft_presets, PresetTier};
+use crate::paths::AppPaths;
+use crate::system::SystemInfo;
+use crate::tweaks::catalog::{all_tweaks, RiskLevel, TweakCategory};
+use crate::tweaks::{
+    apply_all_applicable, apply_all_recommended, apply_tweak, revert_all_tweaks, revert_tweak,
+};
+use crate::ui::onboarding::{
+    can_perform_modifications, render_login_gate, render_onboarding_presentation, LoginGateAction,
+    LoginGateView, OnboardingAction, OnboardingState, OnboardingView, TERMS_AND_LIABILITY_TEXT,
+};
+use crate::ui::theme::{
+    apply_cartier_theme, badge_pill, display_text, load_brand_texture, paint_night_field,
+    pixel_button, pixel_button_sized, slot_tile, tip_card, warning_tip_card, BadgeTone,
+    PixelBtnKind, CYAN, EDGE_TOP, GROUND, GROUND_2, INK, INK_2, INK_3, LINE, LINE_STRONG,
+    PANEL, PANEL_2, SUCCESS, VIOLET, VIOLET_2, WARNING,
+};
+use crate::updater::{
+    check_for_updates, download_verify_and_stage_update, launch_windows_installer, UpdateInfo,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavTab {
+    Home,
+    WindowsTweaks,
+    Minecraft,
+    GameMode,
+    Cleaner,
+    Settings,
+}
+
+impl NavTab {
+    const ALL: &'static [NavTab] = &[
+        NavTab::Home,
+        NavTab::WindowsTweaks,
+        NavTab::Minecraft,
+        NavTab::GameMode,
+        NavTab::Cleaner,
+        NavTab::Settings,
+    ];
+
+    fn label_ro(&self) -> &'static str {
+        match self {
+            NavTab::Home => "1. Acasă & Pași",
+            NavTab::WindowsTweaks => "2. Optimizări Windows",
+            NavTab::Minecraft => "3. Minecraft & Moduri",
+            NavTab::GameMode => "4. Game Mode",
+            NavTab::Cleaner => "5. Curățare Sigură",
+            NavTab::Settings => "6. Cont & Setări",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadinessState {
+    Unconfigured,
+    Partial,
+    Ready,
+}
+
+impl ReadinessState {
+    fn label_ro(&self) -> &'static str {
+        match self {
+            ReadinessState::Unconfigured => "Neconfigurat",
+            ReadinessState::Partial => "Parțial optimizat",
+            ReadinessState::Ready => "Gata de Cartier RP",
+        }
+    }
+
+    fn badge_tone(&self) -> BadgeTone {
+        match self {
+            ReadinessState::Unconfigured => BadgeTone::Muted,
+            ReadinessState::Partial => BadgeTone::Warning,
+            ReadinessState::Ready => BadgeTone::Success,
+        }
+    }
+}
+
+struct AutoSetupResult {
+    backup_state: BackupState,
+    installed_javaw: Option<PathBuf>,
+    java_release_label: String,
+    ram_mb: u64,
+    gc_mode: GcMode,
+    preset_tier: PresetTier,
+    summary_lines: Vec<String>,
+    warnings: Vec<String>,
+}
+
+enum BgEvent {
+    AuthStarted {
+        generation: u64,
+        result: Result<DeviceAuthStart, String>,
+    },
+    AuthPolled {
+        generation: u64,
+        manual: bool,
+        result: Result<PollResult, String>,
+    },
+    AuthLoopbackCallback {
+        generation: u64,
+        outcome: LoopbackOutcome,
+    },
+    SessionRevoked(String),
+    AutoSetupProgress {
+        step: u8,
+        total: u8,
+        label: String,
+    },
+    AutoSetupFinished(AutoSetupResult),
+    RestorePointDone(Result<String, String>),
+    JavaInstalled(Result<(PathBuf, String), String>),
+    FabricInstalled(Result<String, String>),
+    ModsInstalled(Result<String, String>),
+    UpdateChecked {
+        result: Result<Option<UpdateInfo>, String>,
+        manual: bool,
+    },
+    UpdateReadyToInstall(Result<PathBuf, String>),
+}
+
+pub struct OptimizerApp {
+    paths: AppPaths,
+    sys_info: SystemInfo,
+    backup_state: BackupState,
+    active_tab: NavTab,
+    brand_texture: Option<TextureHandle>,
+
+    // Auth, terms & onboarding gates
+    session: Option<StoredSession>,
+    session_notice: Option<String>,
+    onboarding_state: OnboardingState,
+    terms_checkbox: bool,
+    onboarding_step: usize,
+    onboarding_hw_ack: bool,
+    pending_auth: Option<DeviceAuthStart>,
+    auth_listener: Option<LoopbackAuthListener>,
+    auth_generation: u64,
+    last_poll_at: Option<Instant>,
+    poll_in_flight: bool,
+    consent_checkbox: bool,
+
+    // One-click full auto-setup state
+    auto_setup_progress: Option<(u8, u8, String)>,
+    auto_setup_summary: Option<Vec<String>>,
+    auto_setup_warnings: Vec<String>,
+
+    // Tweaks view state
+    selected_category: Option<TweakCategory>,
+    search_query: String,
+
+    // Game Mode
+    game_mode: GameModeController,
+    close_candidates: Vec<CloseCandidate>,
+    last_gamemode_report: Option<GameModeReport>,
+
+    // Minecraft & Mods
+    launchers: Vec<DetectedLauncher>,
+    selected_launcher_idx: usize,
+    custom_mc_dir: String,
+    installed_javaw: Option<PathBuf>,
+    java_release_label: String,
+    ram_mb: u64,
+    gc_mode: GcMode,
+    curated_mods: Vec<CuratedMod>,
+    preset_tier: PresetTier,
+
+    // Cleaner
+    clean_preview: Option<CleanPreview>,
+    clean_old_logs: bool,
+    clean_crash_reports: bool,
+    clean_fabric_cache: bool,
+    clean_web_cache: bool,
+
+    // Updater
+    available_update: Option<UpdateInfo>,
+
+    // Background worker messaging
+    tx: Sender<BgEvent>,
+    rx: Receiver<BgEvent>,
+    busy_label: Option<String>,
+    status_log: Vec<String>,
+}
+
+impl OptimizerApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_cartier_theme(&cc.egui_ctx);
+        let brand_texture = load_brand_texture(&cc.egui_ctx);
+
+        let paths = AppPaths::resolve();
+        let _ = paths.ensure_dirs();
+
+        let sys_info = SystemInfo::detect();
+        let backup_state = BackupState::load(&paths.backup_state_file).unwrap_or_default();
+        let session = load_session(&paths.session_file).ok().flatten();
+        let onboarding_state = OnboardingState::load(&paths.onboarding_file);
+        let terms_checkbox = onboarding_state.is_terms_valid();
+        let consent_checkbox = session.as_ref().map(|s| s.consent_accepted).unwrap_or(false);
+
+        let roots = EnvRoots::from_env();
+        let launchers = detect_launchers(&roots);
+        let selected_launcher_idx = launchers
+            .iter()
+            .position(|l| l.detected_on_disk)
+            .unwrap_or(0);
+        let custom_mc_dir = launchers
+            .get(selected_launcher_idx)
+            .map(|l| l.game_dir.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let installed_javaw = find_installed_temurin_25(&paths);
+        let java_release_label = if installed_javaw.is_some() {
+            "Temurin Java 25 (instalat)".into()
+        } else {
+            "Neinstalat încă".into()
+        };
+
+        let ram_mb = compute_recommended_ram_mb(sys_info.total_ram_mb);
+        let gc_mode = recommended_gc_for_ram(sys_info.total_ram_mb);
+        let preset_tier = recommended_preset_for_ram(sys_info.total_ram_mb);
+
+        let (tx, rx) = mpsc::channel();
+
+        // Silent update check in background
+        let tx_upd = tx.clone();
+        let ctx_upd = cc.egui_ctx.clone();
+        thread::spawn(move || {
+            let res = check_for_updates().map_err(|e| e.to_string());
+            let _ = tx_upd.send(BgEvent::UpdateChecked {
+                result: res,
+                manual: false,
+            });
+            ctx_upd.request_repaint();
+        });
+
+        let curated_mods = curated_mods_for_system(sys_info.total_ram_mb);
+        let app = Self {
+            paths,
+            sys_info,
+            backup_state,
+            active_tab: NavTab::Home,
+            brand_texture,
+            session,
+            session_notice: None,
+            onboarding_state,
+            terms_checkbox,
+            onboarding_step: 0,
+            onboarding_hw_ack: false,
+            pending_auth: None,
+            auth_listener: None,
+            auth_generation: 0,
+            last_poll_at: None,
+            poll_in_flight: false,
+            consent_checkbox,
+            auto_setup_progress: None,
+            auto_setup_summary: None,
+            auto_setup_warnings: Vec::new(),
+            selected_category: None,
+            search_query: String::new(),
+            game_mode: GameModeController::default(),
+            close_candidates: CloseCandidate::default_list(),
+            last_gamemode_report: None,
+            launchers,
+            selected_launcher_idx,
+            custom_mc_dir,
+            installed_javaw,
+            java_release_label,
+            ram_mb,
+            gc_mode,
+            curated_mods,
+            preset_tier,
+            clean_preview: None,
+            clean_old_logs: true,
+            clean_crash_reports: true,
+            clean_fabric_cache: true,
+            clean_web_cache: true,
+            available_update: None,
+            tx,
+            rx,
+            busy_label: None,
+            status_log: vec![
+                "CRP-Optimizer pornit. Toate modificările sunt salvate cu backup automat înainte de aplicare.".into(),
+            ],
+        };
+        app.send_telemetry_if_consented();
+        app
+    }
+
+    fn guard_can_modify(&mut self) -> bool {
+        let allowed = can_perform_modifications(
+            self.session.as_ref(),
+            self.onboarding_state.is_terms_valid(),
+            self.onboarding_state.is_onboarding_completed(),
+        );
+        if !allowed {
+            self.push_status(
+                "Acțiune blocată: trebuie să fii autentificat cu contul Cartier RP, să accepți termenii și să finalizezi prezentarea inițială.",
+            );
+        }
+        allowed
+    }
+
+    fn readiness_state(&self) -> ReadinessState {
+        let tweaks_applied = !self.backup_state.applied_tweak_ids().is_empty();
+        let has_java = self.installed_javaw.is_some();
+        let has_restore = self.backup_state.last_restore_point.is_some();
+
+        if tweaks_applied && has_java {
+            ReadinessState::Ready
+        } else if tweaks_applied || has_java || has_restore {
+            ReadinessState::Partial
+        } else {
+            ReadinessState::Unconfigured
+        }
+    }
+
+    fn persist_onboarding(&mut self) {
+        if let Err(e) = self.onboarding_state.save(&self.paths.onboarding_file) {
+            self.push_status(format!(
+                "Atenție: nu s-a putut salva starea de pornire ({}).",
+                e
+            ));
+        }
+    }
+
+    fn push_status(&mut self, msg: impl Into<String>) {
+        let m = msg.into();
+        self.status_log.insert(0, m);
+        if self.status_log.len() > 30 {
+            self.status_log.truncate(30);
+        }
+    }
+
+    fn save_backups(&mut self) {
+        if let Err(e) = self.backup_state.save(&self.paths.backup_state_file) {
+            self.push_status(format!(
+                "Atenție: nu s-a putut salva fișierul de backup ({}).",
+                e
+            ));
+        }
+    }
+
+    fn selected_launcher(&self) -> &DetectedLauncher {
+        &self.launchers[self.selected_launcher_idx.min(self.launchers.len().saturating_sub(1))]
+    }
+
+    fn current_mc_dir(&self) -> PathBuf {
+        PathBuf::from(self.custom_mc_dir.trim())
+    }
+
+    fn send_telemetry_if_consented(&self) {
+        let Some(sess) = &self.session else {
+            return;
+        };
+        if !sess.consent_accepted {
+            return;
+        }
+        let token = sess.token.clone();
+        let launcher_name = self.selected_launcher().kind.display_name().to_string();
+        let payload = TelemetryPayload::from_system(
+            &self.sys_info,
+            &launcher_name,
+            &self.java_release_label,
+            self.backup_state.applied_tweak_ids(),
+            self.game_mode.active,
+        );
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Err(AuthError::Unauthorized) = send_telemetry(&token, &payload, true) {
+                let _ = tx.send(BgEvent::SessionRevoked(
+                    "Sesiunea ta Cartier RP a expirat sau a fost revocată. Conectează-te din nou pentru a continua.".into(),
+                ));
+            }
+        });
+    }
+
+    fn process_bg_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                BgEvent::SessionRevoked(msg) => {
+                    clear_session(&self.paths.session_file);
+                    self.session = None;
+                    self.cancel_pending_auth();
+                    self.auto_setup_progress = None;
+                    self.busy_label = None;
+                    self.session_notice = Some(msg.clone());
+                    self.push_status(msg);
+                }
+                BgEvent::AuthStarted { generation, result } => {
+                    if generation != self.auth_generation {
+                        continue;
+                    }
+                    self.busy_label = None;
+                    match result {
+                        Ok(started) => {
+                            let url = started.authorize_url.clone();
+                            self.pending_auth = Some(started);
+                            self.last_poll_at = Some(Instant::now());
+                            self.poll_in_flight = false;
+                            let _ = open::that(&url);
+                            self.push_status(
+                                "Browser-ul a fost deschis pentru conectarea cu contul Cartier RP.",
+                            );
+                        }
+                        Err(err) => {
+                            self.auth_listener = None;
+                            self.push_status(format!("Conectare eșuată: {}", err));
+                        }
+                    }
+                }
+                BgEvent::AuthLoopbackCallback {
+                    generation,
+                    outcome,
+                } => {
+                    if generation != self.auth_generation {
+                        continue;
+                    }
+                    self.auth_listener = None;
+                    Self::bring_window_to_foreground(ctx);
+                    match outcome {
+                        LoopbackOutcome::Approved => {
+                            if self.pending_auth.is_some() && self.session.is_none() {
+                                self.push_status(
+                                    "Conectare confirmată în browser. Se finalizează autentificarea...",
+                                );
+                                self.trigger_poll_now(false, ctx);
+                            }
+                        }
+                        LoopbackOutcome::Denied => {
+                            if self.pending_auth.is_some() {
+                                self.cancel_pending_auth();
+                                self.push_status("Conectarea a fost anulată din browser.");
+                            }
+                        }
+                    }
+                }
+                BgEvent::AuthPolled {
+                    generation,
+                    manual,
+                    result,
+                } => {
+                    if generation != self.auth_generation
+                        || self.pending_auth.is_none()
+                        || self.session.is_some()
+                    {
+                        continue;
+                    }
+                    self.poll_in_flight = false;
+                    match result {
+                        Ok(PollResult::Pending) => {
+                            if manual {
+                                self.push_status(
+                                    "Cererea este încă în așteptare pe web.cartier-rp.com.",
+                                );
+                            }
+                        }
+                        Ok(PollResult::Approved {
+                            token,
+                            user,
+                            consent_accepted_at,
+                        }) => {
+                            let consented =
+                                self.consent_checkbox || consent_accepted_at.is_some();
+                            self.consent_checkbox = consented;
+                            let sess = StoredSession {
+                                token,
+                                user: user.clone(),
+                                consent_accepted: consented,
+                                consent_accepted_at: if consented {
+                                    Some(Utc::now())
+                                } else {
+                                    None
+                                },
+                                logged_in_at: Utc::now(),
+                            };
+                            let _ = save_session(&self.paths.session_file, &sess);
+                            self.session = Some(sess);
+                            self.session_notice = None;
+                            self.pending_auth = None;
+                            self.auth_listener = None;
+                            self.poll_in_flight = false;
+                            Self::bring_window_to_foreground(ctx);
+                            self.push_status(format!(
+                                "Conectat cu succes ca {}.",
+                                user.display_label()
+                            ));
+                            self.send_telemetry_if_consented();
+                        }
+                        Ok(PollResult::Denied) => {
+                            self.cancel_pending_auth();
+                            self.push_status("Conectarea a fost anulată pe site.");
+                        }
+                        Ok(PollResult::Expired) => {
+                            self.cancel_pending_auth();
+                            self.push_status(
+                                "Sesiunea de conectare a expirat. Poți începe o conectare nouă.",
+                            );
+                        }
+                        Err(err) => {
+                            self.push_status(format!("Verificare conectare: {}", err));
+                        }
+                    }
+                }
+                BgEvent::AutoSetupProgress { step, total, label } => {
+                    self.busy_label = Some(format!("Pasul {}/{}: {}", step, total, label));
+                    self.auto_setup_progress = Some((step, total, label));
+                }
+                BgEvent::AutoSetupFinished(res) => {
+                    self.busy_label = None;
+                    self.auto_setup_progress = None;
+                    self.backup_state = res.backup_state;
+                    self.installed_javaw = res.installed_javaw;
+                    self.java_release_label = res.java_release_label;
+                    self.ram_mb = res.ram_mb;
+                    self.gc_mode = res.gc_mode;
+                    self.preset_tier = res.preset_tier;
+                    self.auto_setup_summary = Some(res.summary_lines);
+                    self.auto_setup_warnings = res.warnings;
+                    self.save_backups();
+                    self.push_status(
+                        "Configurarea automată completă s-a încheiat. PC-ul este pregătit pentru Cartier RP.",
+                    );
+                    self.send_telemetry_if_consented();
+                }
+                BgEvent::RestorePointDone(res) => {
+                    self.busy_label = None;
+                    match res {
+                        Ok(msg) => {
+                            self.backup_state.last_restore_point = Some(Utc::now());
+                            self.save_backups();
+                            self.push_status(msg);
+                        }
+                        Err(err) => self.push_status(format!("Punct de restaurare: {}", err)),
+                    }
+                }
+                BgEvent::JavaInstalled(res) => {
+                    self.busy_label = None;
+                    match res {
+                        Ok((javaw, rel)) => {
+                            self.installed_javaw = Some(javaw.clone());
+                            self.java_release_label = format!("Temurin {}", rel);
+                            let gpu_res =
+                                enable_high_perf_gpu_for_java(&javaw, &mut self.backup_state);
+                            let args = build_jvm_args(self.ram_mb, self.gc_mode);
+                            let mc_dir = self.current_mc_dir();
+                            let kind = self.selected_launcher().kind;
+                            let prof_res = configure_launcher_java_profile(
+                                kind,
+                                &mc_dir,
+                                &javaw,
+                                &args,
+                                &self.paths,
+                                &mut self.backup_state,
+                            );
+                            self.save_backups();
+                            self.push_status(format!(
+                                "Temurin Java 25 ({}) instalat și verificat SHA-256.",
+                                rel
+                            ));
+                            if let Ok(g) = gpu_res {
+                                self.push_status(g);
+                            }
+                            match prof_res {
+                                Ok(p) => self.push_status(p),
+                                Err(e) => self.push_status(format!("Profil launcher: {}", e)),
+                            }
+                            self.send_telemetry_if_consented();
+                        }
+                        Err(err) => self.push_status(format!("Instalare Java 25 eșuată: {}", err)),
+                    }
+                }
+                BgEvent::FabricInstalled(res) => {
+                    self.busy_label = None;
+                    match res {
+                        Ok(msg) => self.push_status(msg),
+                        Err(err) => self.push_status(format!("Instalare Fabric: {}", err)),
+                    }
+                }
+                BgEvent::ModsInstalled(res) => {
+                    self.busy_label = None;
+                    match res {
+                        Ok(msg) => self.push_status(msg),
+                        Err(err) => self.push_status(format!("Instalare moduri: {}", err)),
+                    }
+                }
+                BgEvent::UpdateChecked { result, manual } => {
+                    self.busy_label = None;
+                    match result {
+                        Ok(Some(info)) => {
+                            self.push_status(format!(
+                                "Actualizare disponibilă: {} (versiunea curentă: v{}).",
+                                info.latest_version,
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                            self.available_update = Some(info);
+                        }
+                        Ok(None) => {
+                            if manual {
+                                self.push_status(format!(
+                                    "Ești deja pe cea mai recentă versiune (v{}).",
+                                    env!("CARGO_PKG_VERSION")
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.push_status(format!(
+                                    "Verificarea actualizărilor a eșuat: {}",
+                                    err
+                                ));
+                            }
+                        }
+                    }
+                }
+                BgEvent::UpdateReadyToInstall(res) => {
+                    self.busy_label = None;
+                    match res {
+                        Ok(staged_installer) => match launch_windows_installer(&staged_installer) {
+                            Ok(()) => {
+                                self.push_status(
+                                    "Actualizarea a fost verificată SHA-256. Installer-ul pornește...",
+                                );
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(e) => {
+                                self.push_status(format!("Eroare la pornirea actualizării: {}", e))
+                            }
+                        },
+                        Err(err) => self.push_status(format!("Actualizare eșuată: {}", err)),
+                    }
+                }
+            }
+        }
+
+        if let Some(pending) = self.pending_auth.clone() {
+            let interval = Duration::from_secs(pending.interval);
+            let should_poll = !self.poll_in_flight
+                && self
+                    .last_poll_at
+                    .map(|t| t.elapsed() >= interval)
+                    .unwrap_or(true);
+            if should_poll {
+                self.trigger_poll_now(false, ctx);
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn bring_window_to_foreground(ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        bring_app_window_to_foreground_os();
+    }
+
+    fn cancel_pending_auth(&mut self) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.pending_auth = None;
+        self.auth_listener = None;
+        self.last_poll_at = None;
+        self.poll_in_flight = false;
+    }
+
+    fn trigger_poll_now(&mut self, manual: bool, ctx: &egui::Context) {
+        let Some(pending) = self.pending_auth.clone() else {
+            return;
+        };
+        self.last_poll_at = Some(Instant::now());
+        self.poll_in_flight = true;
+        let generation = self.auth_generation;
+        let tx = self.tx.clone();
+        let poll_token = pending.poll_token;
+        let egui_ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = poll_device_auth(&poll_token).map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::AuthPolled {
+                generation,
+                manual,
+                result,
+            });
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn trigger_device_login(&mut self, ctx: &egui::Context) {
+        if self.busy_label.is_some() || !self.terms_checkbox {
+            return;
+        }
+        if !self.onboarding_state.is_terms_valid() {
+            self.onboarding_state.record_terms_accepted();
+            self.persist_onboarding();
+        }
+        self.cancel_pending_auth();
+        let generation = self.auth_generation;
+        self.busy_label = Some("Se pregătește conectarea cu web.cartier-rp.com...".into());
+
+        let tx_cb = self.tx.clone();
+        let ctx_cb = ctx.clone();
+        let callback_params = match LoopbackAuthListener::bind_and_spawn(move |outcome| {
+            let _ = tx_cb.send(BgEvent::AuthLoopbackCallback {
+                generation,
+                outcome,
+            });
+            ctx_cb.request_repaint();
+        }) {
+            Ok(listener) => {
+                let params = (listener.port(), listener.state().to_string());
+                self.auth_listener = Some(listener);
+                Some(params)
+            }
+            Err(_) => {
+                self.auth_listener = None;
+                None
+            }
+        };
+
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        thread::spawn(move || {
+            let cb_ref = callback_params
+                .as_ref()
+                .map(|(port, state)| (*port, state.as_str()));
+            let result = start_device_auth(cb_ref).map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::AuthStarted { generation, result });
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn sign_out(&mut self) {
+        if self.game_mode.active {
+            let _ = self.game_mode.deactivate(&mut self.backup_state);
+            self.save_backups();
+        }
+        if let Some(sess) = self.session.take() {
+            let token = sess.token;
+            thread::spawn(move || {
+                let _ = revoke_auth(&token);
+            });
+        }
+        clear_session(&self.paths.session_file);
+        self.cancel_pending_auth();
+        self.session_notice = None;
+        self.push_status(
+            "Te-ai deconectat din contul Cartier RP și sesiunea locală a fost ștearsă.",
+        );
+    }
+
+    fn trigger_restore_point(&mut self, ctx: &egui::Context) {
+        if !self.guard_can_modify() || self.busy_label.is_some() {
+            return;
+        }
+        self.busy_label = Some("Se creează punctul de restaurare Windows...".into());
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = create_system_restore_point("CRP-Optimizer Backup")
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::RestorePointDone(res));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn apply_recommended_tweaks(&mut self) {
+        if !self.guard_can_modify() {
+            return;
+        }
+        let (applied, errs) = apply_all_recommended(&self.sys_info, &mut self.backup_state);
+        self.save_backups();
+        self.push_status(format!(
+            "Au fost aplicate {} optimizări Windows recomandate (backup salvat automat).",
+            applied
+        ));
+        for e in errs {
+            self.push_status(format!("Eroare: {}", e));
+        }
+        self.send_telemetry_if_consented();
+    }
+
+    fn apply_all_applicable_tweaks(&mut self) {
+        if !self.guard_can_modify() {
+            return;
+        }
+        let (applied, errs) = apply_all_applicable(&self.sys_info, &mut self.backup_state);
+        self.save_backups();
+        self.push_status(format!(
+            "Au fost aplicate {} optimizări aplicabile (inclusiv opțiunile avansate).",
+            applied
+        ));
+        for e in errs {
+            self.push_status(format!("Eroare: {}", e));
+        }
+        self.send_telemetry_if_consented();
+    }
+
+    fn revert_everything_to_original(&mut self) {
+        if !self.guard_can_modify() {
+            return;
+        }
+        if self.game_mode.active {
+            let gm_msg = self.game_mode.deactivate(&mut self.backup_state);
+            self.push_status(gm_msg);
+        }
+        let (rev, errs) = revert_all_tweaks(&mut self.backup_state);
+        if !self.backup_state.file_backups.is_empty() {
+            match restore_minecraft_presets(&mut self.backup_state) {
+                Ok(msg) => self.push_status(msg),
+                Err(e) => self.push_status(format!("Restaurare Minecraft: {}", e)),
+            }
+        }
+        self.save_backups();
+        self.auto_setup_summary = None;
+        self.auto_setup_warnings.clear();
+        self.push_status(format!(
+            "Revenire totală finalizată: {} optimizări Windows restaurate la valorile originale.",
+            rev
+        ));
+        for e in errs {
+            self.push_status(format!("Eroare restaurare: {}", e));
+        }
+        self.send_telemetry_if_consented();
+    }
+
+    fn toggle_game_mode(&mut self) {
+        if !self.guard_can_modify() {
+            return;
+        }
+        if self.game_mode.active {
+            let msg = self.game_mode.deactivate(&mut self.backup_state);
+            self.save_backups();
+            self.push_status(msg);
+            self.send_telemetry_if_consented();
+        } else {
+            let report = self.game_mode.activate(
+                &self.sys_info,
+                &self.close_candidates,
+                &mut self.backup_state,
+            );
+            self.save_backups();
+            self.push_status(report.summary_ro.clone());
+            self.last_gamemode_report = Some(report);
+            self.send_telemetry_if_consented();
+        }
+    }
+
+    fn refresh_game_mode_pinning(&mut self) {
+        if !self.guard_can_modify() || !self.game_mode.active {
+            return;
+        }
+        let n = self.game_mode.refresh_minecraft_pinning(&self.sys_info);
+        self.push_status(format!(
+            "Afinitate P-core și prioritate ridicată aplicate pe {} procese Minecraft.",
+            n
+        ));
+    }
+
+    fn trigger_install_java(&mut self, ctx: &egui::Context) {
+        if !self.guard_can_modify() || self.busy_label.is_some() {
+            return;
+        }
+        self.busy_label = Some("Se descarcă și verifică SHA-256 Temurin Java 25...".into());
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = download_and_install_temurin_25(&paths).map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::JavaInstalled(res));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn apply_launcher_java_profile(&mut self) {
+        if !self.guard_can_modify() {
+            return;
+        }
+        let Some(javaw) = self.installed_javaw.clone() else {
+            return;
+        };
+        let args = build_jvm_args(self.ram_mb, self.gc_mode);
+        let mc_dir = self.current_mc_dir();
+        let kind = self.selected_launcher().kind;
+        if let Ok(g) = enable_high_perf_gpu_for_java(&javaw, &mut self.backup_state) {
+            self.push_status(g);
+        }
+        match configure_launcher_java_profile(
+            kind,
+            &mc_dir,
+            &javaw,
+            &args,
+            &self.paths,
+            &mut self.backup_state,
+        ) {
+            Ok(msg) => {
+                self.save_backups();
+                self.push_status(msg);
+            }
+            Err(e) => self.push_status(format!("Eroare profil launcher: {}", e)),
+        }
+    }
+
+    fn trigger_install_fabric(&mut self, ctx: &egui::Context) {
+        if !self.guard_can_modify() || self.busy_label.is_some() {
+            return;
+        }
+        self.busy_label = Some("Se instalează profilul Fabric 26.3...".into());
+        let mc_dir = self.current_mc_dir();
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = install_fabric_loader_profile(&mc_dir).map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::FabricInstalled(res));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn trigger_install_mods(&mut self, ctx: &egui::Context) {
+        if !self.guard_can_modify() || self.busy_label.is_some() {
+            return;
+        }
+        self.busy_label = Some("Se descarcă și verifică modurile Fabric 26.3...".into());
+        let mc_dir = self.current_mc_dir();
+        let selected = self.curated_mods.clone();
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = install_curated_mods(&mc_dir, &selected)
+                .map(|rep| {
+                    if rep.errors.is_empty() {
+                        format!(
+                            "Moduri instalate: {} | Sărite: {} | Erori: 0",
+                            rep.installed.len(),
+                            rep.skipped.len()
+                        )
+                    } else {
+                        format!(
+                            "Moduri instalate: {} | Erori ({}): {}",
+                            rep.installed.len(),
+                            rep.errors.len(),
+                            rep.errors.join("; ")
+                        )
+                    }
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::ModsInstalled(res));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn apply_mc_preset(&mut self) {
+        if !self.guard_can_modify() {
+            return;
+        }
+        let mc_dir = self.current_mc_dir();
+        match apply_minecraft_presets(
+            &mc_dir,
+            self.preset_tier,
+            &self.paths,
+            &mut self.backup_state,
+        ) {
+            Ok(msg) => {
+                self.save_backups();
+                self.push_status(msg);
+            }
+            Err(e) => self.push_status(format!("Eroare preseturi: {}", e)),
+        }
+    }
+
+    fn restore_mc_preset(&mut self) {
+        if !self.guard_can_modify() {
+            return;
+        }
+        match restore_minecraft_presets(&mut self.backup_state) {
+            Ok(msg) => {
+                self.save_backups();
+                self.push_status(msg);
+            }
+            Err(e) => self.push_status(format!("Eroare restaurare: {}", e)),
+        }
+    }
+
+    fn execute_safe_clean(&mut self, preview: &CleanPreview) {
+        if !self.guard_can_modify() {
+            return;
+        }
+        let mut cats = Vec::new();
+        if self.clean_old_logs {
+            cats.push(CleanCategory::OldLogs);
+        }
+        if self.clean_crash_reports {
+            cats.push(CleanCategory::CrashReports);
+        }
+        if self.clean_fabric_cache {
+            cats.push(CleanCategory::FabricRemapCache);
+        }
+        if self.clean_web_cache {
+            cats.push(CleanCategory::LauncherWebCache);
+        }
+        let mc_dir = self.current_mc_dir();
+        let res = execute_clean(&mc_dir, preview, &cats);
+        self.push_status(format!(
+            "Curățare finalizată: {} fișiere șterse ({} eliberați, {} ignorate deoarece erau folosite).",
+            res.files_removed,
+            format_bytes_human(res.bytes_freed),
+            res.skipped_locked
+        ));
+        self.clean_preview = Some(scan_cleanable(&mc_dir));
+    }
+
+    /// One-Click Full Automatic Setup running all 5 steps in a background worker thread.
+    fn trigger_auto_setup(&mut self, ctx: &egui::Context) {
+        if !self.guard_can_modify() || self.busy_label.is_some() {
+            return;
+        }
+
+        self.auto_setup_summary = None;
+        self.auto_setup_warnings.clear();
+        self.auto_setup_progress = Some((
+            1,
+            5,
+            "Se pregătește punctul de restaurare Windows...".into(),
+        ));
+        self.busy_label = Some("Pasul 1/5: Se pregătește punctul de restaurare Windows...".into());
+
+        let paths = self.paths.clone();
+        let sys_info = self.sys_info.clone();
+        let mut backup_state = self.backup_state.clone();
+        let selected_launcher = self.selected_launcher().clone();
+        let mc_dir = self.current_mc_dir();
+        let any_launcher_detected = self.launchers.iter().any(|l| l.detected_on_disk);
+        let mut installed_javaw = self.installed_javaw.clone();
+        let mut java_release_label = self.java_release_label.clone();
+        let ram_mb = compute_recommended_ram_mb(sys_info.total_ram_mb);
+        let gc_mode = recommended_gc_for_ram(sys_info.total_ram_mb);
+        let preset_tier = recommended_preset_for_ram(sys_info.total_ram_mb);
+        let curated_mods = curated_mods_for_system(sys_info.total_ram_mb);
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+
+        thread::spawn(move || {
+            let mut summary = Vec::new();
+            let mut warnings = Vec::new();
+
+            let report_step = |step: u8, label: &str| {
+                let _ = tx.send(BgEvent::AutoSetupProgress {
+                    step,
+                    total: 5,
+                    label: label.to_string(),
+                });
+                egui_ctx.request_repaint();
+            };
+
+            // Step 1/5: Windows System Restore Point
+            report_step(1, "Se creează Punctul de Restaurare Windows...");
+            if backup_state.last_restore_point.is_some() {
+                summary.push(
+                    "Punct de Restaurare Windows: deja existent (păstrat intact).".into(),
+                );
+            } else {
+                match create_system_restore_point("CRP-Optimizer Backup") {
+                    Ok(msg) => {
+                        backup_state.last_restore_point = Some(Utc::now());
+                        let _ = backup_state.save(&paths.backup_state_file);
+                        summary.push(format!("Punct de Restaurare Windows: {}", msg));
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "Punct de restaurare Windows sărit ({}). Backup-ul intern rămâne activ.",
+                            e
+                        ));
+                    }
+                }
+            }
+
+            // Step 2/5: Safe & Recommended Windows optimizations tailored to hardware
+            report_step(2, "Se aplică optimizările Windows recomandate...");
+            let (applied, tweak_errs) = apply_all_recommended(&sys_info, &mut backup_state);
+            let _ = backup_state.save(&paths.backup_state_file);
+            summary.push(format!(
+                "Optimizări Windows: {} aplicate nou ({} active în total, cu backup automat).",
+                applied,
+                backup_state.applied_tweak_ids().len()
+            ));
+            for err in tweak_errs {
+                warnings.push(format!("Optimizare Windows: {}", err));
+            }
+
+            // Step 3/5: Java 25 + High-Performance GPU + Launcher profile
+            report_step(
+                3,
+                "Se instalează Adoptium Temurin Java 25 și accelerarea GPU...",
+            );
+            if installed_javaw.is_none() {
+                match download_and_install_temurin_25(&paths) {
+                    Ok((javaw, rel)) => {
+                        installed_javaw = Some(javaw);
+                        java_release_label = format!("Temurin {}", rel);
+                        summary.push(format!(
+                            "Java 25: Temurin {} instalat și verificat SHA-256.",
+                            rel
+                        ));
+                    }
+                    Err(e) => {
+                        warnings.push(format!("Instalare Java 25: {}", e));
+                    }
+                }
+            } else {
+                summary.push("Java 25: Adoptium Temurin 25 era deja instalat.".into());
+            }
+
+            let mc_available = any_launcher_detected || mc_dir.exists();
+            if let Some(ref javaw) = installed_javaw {
+                match enable_high_perf_gpu_for_java(javaw, &mut backup_state) {
+                    Ok(g) => summary.push(format!("GPU Java: {}", g)),
+                    Err(e) => warnings.push(format!("GPU High-Performance Java: {}", e)),
+                }
+
+                if mc_available {
+                    let args = build_jvm_args(ram_mb, gc_mode);
+                    match configure_launcher_java_profile(
+                        selected_launcher.kind,
+                        &mc_dir,
+                        javaw,
+                        &args,
+                        &paths,
+                        &mut backup_state,
+                    ) {
+                        Ok(msg) => summary.push(format!(
+                            "Launcher ({}): {}",
+                            selected_launcher.kind.display_name(),
+                            msg
+                        )),
+                        Err(e) => warnings.push(format!("Profil launcher: {}", e)),
+                    }
+                } else {
+                    warnings.push(
+                        "Nu a fost detectat încă un launcher Minecraft pe disc. Poți alege folderul jocului din tab-ul 3. Minecraft & Moduri.".into(),
+                    );
+                }
+                let _ = backup_state.save(&paths.backup_state_file);
+            }
+
+            // Step 4/5: Fabric 26.3 + Verified Performance Mods + Balanced Preset
+            report_step(
+                4,
+                "Se instalează Fabric 26.3, modurile de performanță și presetul grafic...",
+            );
+            if mc_available {
+                match install_fabric_loader_profile(&mc_dir) {
+                    Ok(msg) => summary.push(format!("Fabric 26.3: {}", msg)),
+                    Err(e) => warnings.push(format!("Fabric 26.3: {}", e)),
+                }
+
+                match install_curated_mods(&mc_dir, &curated_mods) {
+                    Ok(rep) => {
+                        summary.push(format!(
+                            "Moduri Fabric 26.3: {} instalate, {} deja prezente.",
+                            rep.installed.len(),
+                            rep.skipped.len()
+                        ));
+                        for err in rep.errors {
+                            warnings.push(format!("Mod: {}", err));
+                        }
+                    }
+                    Err(e) => warnings.push(format!("Instalare moduri: {}", e)),
+                }
+
+                match apply_minecraft_presets(&mc_dir, preset_tier, &paths, &mut backup_state) {
+                    Ok(msg) => summary.push(format!("Preset grafic: {}", msg)),
+                    Err(e) => warnings.push(format!("Preset grafic: {}", e)),
+                }
+                let _ = backup_state.save(&paths.backup_state_file);
+            } else {
+                summary.push(
+                    "Minecraft & Moduri: sărit temporar până selectezi launcher-ul în 3. Minecraft & Moduri.".into(),
+                );
+            }
+
+            // Step 5/5: Safe Clean of stale logs, crash reports & caches
+            report_step(5, "Se curăță fișierele temporare vechi (Safe Clean)...");
+            if mc_available {
+                let preview = scan_cleanable(&mc_dir);
+                let res = execute_clean(
+                    &mc_dir,
+                    &preview,
+                    &[
+                        CleanCategory::OldLogs,
+                        CleanCategory::CrashReports,
+                        CleanCategory::FabricRemapCache,
+                        CleanCategory::LauncherWebCache,
+                    ],
+                );
+                summary.push(format!(
+                    "Curățare sigură: {} fișiere temporare șterse ({} eliberați). Lumile și tastele au rămas intacte.",
+                    res.files_removed,
+                    format_bytes_human(res.bytes_freed)
+                ));
+            } else {
+                summary.push("Curățare sigură: nimic de curățat momentan.".into());
+            }
+
+            let _ = tx.send(BgEvent::AutoSetupFinished(AutoSetupResult {
+                backup_state,
+                installed_javaw,
+                java_release_label,
+                ram_mb,
+                gc_mode,
+                preset_tier,
+                summary_lines: summary,
+                warnings,
+            }));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn render_top_bar(&mut self, ctx: &egui::Context) {
+        let applied_cnt = self.backup_state.applied_tweak_ids().len();
+        let has_anything_to_revert =
+            applied_cnt > 0 || self.game_mode.active || !self.backup_state.file_backups.is_empty();
+        let readiness = self.readiness_state();
+
+        egui::TopBottomPanel::top("top_header")
+            .frame(
+                egui::Frame::none()
+                    .fill(GROUND_2)
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .inner_margin(Margin::symmetric(14.0, 9.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.brand_texture {
+                        ui.image((tex.id(), Vec2::splat(28.0)));
+                    }
+                    ui.label(display_text("CRP-Optimizer", 19.0).color(INK));
+                    badge_pill(
+                        ui,
+                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                        BadgeTone::Violet,
+                    );
+
+                    ui.separator();
+                    badge_pill(
+                        ui,
+                        &format!("Stare PC: {}", readiness.label_ro()),
+                        readiness.badge_tone(),
+                    );
+
+                    badge_pill(
+                        ui,
+                        &format!("Optimizări: {}", applied_cnt),
+                        if applied_cnt > 0 {
+                            BadgeTone::Success
+                        } else {
+                            BadgeTone::Muted
+                        },
+                    );
+
+                    if self.game_mode.active {
+                        badge_pill(ui, "GAME MODE ACTIV", BadgeTone::Cyan);
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(upd) = self.available_update.clone() {
+                            if pixel_button(
+                                ui,
+                                &format!("Actualizare {}", upd.latest_version),
+                                PixelBtnKind::Primary,
+                            )
+                            .clicked()
+                            {
+                                self.active_tab = NavTab::Settings;
+                            }
+                        }
+
+                        if has_anything_to_revert
+                            && pixel_button(
+                                ui,
+                                "Revenire totală la original",
+                                PixelBtnKind::Danger,
+                            )
+                            .clicked()
+                        {
+                            self.revert_everything_to_original();
+                        }
+
+                        if !self.sys_info.is_admin && cfg!(windows) {
+                            badge_pill(ui, "Fără Administrator", BadgeTone::Warning);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("nav_sidebar")
+            .resizable(false)
+            .exact_width(220.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(GROUND_2)
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .inner_margin(Margin::same(12.0)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("NAVIGARE")
+                        .size(11.0)
+                        .strong()
+                        .color(INK_3),
+                );
+                ui.add_space(8.0);
+
+                for tab in NavTab::ALL {
+                    let selected = self.active_tab == *tab;
+                    let fill = if selected { PANEL_2 } else { Color32::TRANSPARENT };
+                    let stroke = if selected {
+                        Stroke::new(1.0_f32, EDGE_TOP)
+                    } else {
+                        Stroke::new(1.0_f32, Color32::TRANSPARENT)
+                    };
+                    let text_color = if selected { INK } else { INK_2 };
+
+                    let resp = egui::Frame::none()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .rounding(Rounding::ZERO)
+                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if selected {
+                                    ui.label(RichText::new("▸").color(CYAN).strong());
+                                }
+                                ui.label(
+                                    RichText::new(tab.label_ro())
+                                        .size(13.5)
+                                        .strong()
+                                        .color(text_color),
+                                );
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        self.active_tab = *tab;
+                    }
+                    ui.add_space(4.0);
+                }
+
+                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new("Cartier RP - 2026")
+                            .size(11.0)
+                            .color(INK_3),
+                    );
+                    if let Some(sess) = &self.session {
+                        ui.add_space(4.0);
+                        badge_pill(
+                            ui,
+                            &format!("Cont: {}", sess.user.display_label()),
+                            BadgeTone::Muted,
+                        );
+                    }
+                    if let Some(busy) = &self.busy_label {
+                        ui.add_space(8.0);
+                        egui::Frame::none()
+                            .fill(PANEL)
+                            .stroke(Stroke::new(1.0_f32, VIOLET))
+                            .rounding(Rounding::ZERO)
+                            .inner_margin(Margin::same(8.0))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new(busy).size(11.5).color(VIOLET_2));
+                                });
+                            });
+                    }
+                });
+            });
+    }
+
+    fn render_status_bar(&self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(GROUND_2)
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .inner_margin(Margin::symmetric(14.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                if let Some(latest) = self.status_log.first() {
+                    ui.label(RichText::new(latest).size(12.0).color(INK_2));
+                }
+            });
+    }
+
+    fn render_home_tab(&mut self, ui: &mut egui::Ui) {
+        let readiness = self.readiness_state();
+
+        ui.horizontal(|ui| {
+            ui.label(display_text("1. Acasă & Pași", 22.0).color(INK));
+            ui.add_space(8.0);
+            badge_pill(
+                ui,
+                &format!("Stare PC: {}", readiness.label_ro()),
+                readiness.badge_tone(),
+            );
+        });
+        ui.add_space(8.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 1. HERO: One-Click Full Automatic Setup
+            tip_card(ui, true, |ui| {
+                ui.horizontal(|ui| {
+                    badge_pill(ui, "RECOMANDAT - ZERO SETĂRI MANUALE", BadgeTone::Violet);
+                    if self.installed_javaw.is_some()
+                        && !self.backup_state.applied_tweak_ids().is_empty()
+                    {
+                        badge_pill(ui, "OPTIMIZAT", BadgeTone::Success);
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(display_text("Configurare Automată Completă - 1 Click", 20.0).color(INK));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Pregătește întregul PC și clientul Minecraft printr-un singur click: Punct de Restaurare Windows, optimizări Windows sigure, Adoptium Temurin Java 25 + GPU High-Performance, Fabric 26.3 + 20 de moduri de performanță (inclusiv crppackoptimizer 1.2.0), preset grafic echilibrat și curățare sigură.",
+                    )
+                    .size(13.0)
+                    .color(INK_2),
+                );
+                ui.add_space(10.0);
+
+                if let Some((step, total, label)) = self.auto_setup_progress.clone() {
+                    let progress = (step as f32 / total as f32).clamp(0.05, 1.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!("Pasul {}/{}: {}", step, total, label))
+                                .strong()
+                                .color(CYAN),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .fill(VIOLET)
+                            .show_percentage(),
+                    );
+                } else {
+                    let enabled = self.busy_label.is_none();
+                    ui.horizontal_wrapped(|ui| {
+                        let resp = ui.add_enabled_ui(enabled, |ui| {
+                            pixel_button_sized(
+                                ui,
+                                "Configurează tot automat (Recomandat)",
+                                PixelBtnKind::Primary,
+                                Vec2::new(330.0, 44.0),
+                                15.0,
+                            )
+                        });
+                        if resp.inner.clicked() {
+                            self.trigger_auto_setup(ui.ctx());
+                        }
+                        if pixel_button(ui, "Punct de Restaurare", PixelBtnKind::Stone).clicked() {
+                            self.trigger_restore_point(ui.ctx());
+                        }
+                    });
+                }
+
+                if let Some(lines) = self.auto_setup_summary.clone() {
+                    ui.add_space(10.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(12, 34, 22))
+                        .stroke(Stroke::new(1.0_f32, SUCCESS))
+                        .rounding(Rounding::ZERO)
+                        .inner_margin(Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Rezumat configurare automată:")
+                                    .strong()
+                                    .color(SUCCESS),
+                            );
+                            ui.add_space(4.0);
+                            for line in lines {
+                                ui.label(RichText::new(format!("• {}", line)).size(12.0).color(INK));
+                            }
+                            if !self.auto_setup_warnings.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Observații:")
+                                        .strong()
+                                        .size(12.0)
+                                        .color(WARNING),
+                                );
+                                for w in &self.auto_setup_warnings {
+                                    ui.label(
+                                        RichText::new(format!("• {}", w))
+                                            .size(11.5)
+                                            .color(WARNING),
+                                    );
+                                }
+                            }
+                        });
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // 2. One-Click Game Mode Quick Toggle right on Home
+            tip_card(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                display_text(
+                                    "Mod de Joc Rapid (înainte să intri pe Cartier RP)",
+                                    16.5,
+                                )
+                                .color(INK),
+                            );
+                            if self.game_mode.active {
+                                badge_pill(ui, "ACTIV", BadgeTone::Cyan);
+                            } else {
+                                badge_pill(ui, "OPRIT", BadgeTone::Muted);
+                            }
+                        });
+                        ui.add_space(3.0);
+                        let cpu_hint = if self.sys_info.hybrid_cpu.is_hybrid {
+                            format!(
+                                "CPU hibrid detectat: {} fire P-core pentru Minecraft, {} fire E-core pentru fundal.",
+                                self.sys_info.hybrid_cpu.p_core_logical_count,
+                                self.sys_info.hybrid_cpu.e_core_logical_count
+                            )
+                        } else {
+                            "Prioritate ridicată pentru Minecraft, plan de alimentare High Performance și eliberare RAM inactiv.".into()
+                        };
+                        ui.label(RichText::new(cpu_hint).size(12.5).color(INK_2));
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.game_mode.active {
+                            if pixel_button_sized(
+                                ui,
+                                "Dezactivează Game Mode",
+                                PixelBtnKind::Danger,
+                                Vec2::new(220.0, 40.0),
+                                14.0,
+                            )
+                            .clicked()
+                            {
+                                self.toggle_game_mode();
+                            }
+                        } else if pixel_button_sized(
+                            ui,
+                            "Activează Game Mode",
+                            PixelBtnKind::Primary,
+                            Vec2::new(220.0, 40.0),
+                            14.0,
+                        )
+                        .clicked()
+                        {
+                            self.toggle_game_mode();
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 3. Clear numbered step cards with direct jump buttons
+            tip_card(ui, false, |ui| {
+                ui.label(display_text("Pașii esențiali pe scurt", 16.0).color(VIOLET_2));
+                ui.add_space(6.0);
+
+                let step1_ok = self.backup_state.last_restore_point.is_some();
+                let step2_ok = !self.backup_state.applied_tweak_ids().is_empty();
+                let step3_ok = self.installed_javaw.is_some();
+                let step4_ok = self.game_mode.active;
+
+                ui.columns(2, |cols| {
+                    render_home_step_box(
+                        &mut cols[0],
+                        "Pasul 1",
+                        "Punct de Restaurare Windows",
+                        step1_ok,
+                        if step1_ok {
+                            "Creat și salvat."
+                        } else {
+                            "Recomandat înainte de modificări."
+                        },
+                    );
+                    render_home_step_box(
+                        &mut cols[1],
+                        "Pasul 2",
+                        "Optimizări Windows",
+                        step2_ok,
+                        &format!(
+                            "{} optimizări active (100% reversibile).",
+                            self.backup_state.applied_tweak_ids().len()
+                        ),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if pixel_button(ui, "Deschide 2. Optimizări Windows", PixelBtnKind::Stone)
+                        .clicked()
+                    {
+                        self.active_tab = NavTab::WindowsTweaks;
+                    }
+                    if pixel_button(ui, "Deschide 3. Minecraft & Moduri", PixelBtnKind::Stone)
+                        .clicked()
+                    {
+                        self.active_tab = NavTab::Minecraft;
+                    }
+                    if pixel_button(ui, "Deschide 4. Game Mode", PixelBtnKind::Stone).clicked() {
+                        self.active_tab = NavTab::GameMode;
+                    }
+                    if pixel_button(ui, "Deschide 5. Curățare Sigură", PixelBtnKind::Stone)
+                        .clicked()
+                    {
+                        self.active_tab = NavTab::Cleaner;
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    badge_pill(
+                        ui,
+                        if step1_ok {
+                            "1. Restore Point: OK"
+                        } else {
+                            "1. Restore Point: Neefectuat"
+                        },
+                        if step1_ok {
+                            BadgeTone::Success
+                        } else {
+                            BadgeTone::Muted
+                        },
+                    );
+                    badge_pill(
+                        ui,
+                        if step2_ok {
+                            "2. Windows: Optimizat"
+                        } else {
+                            "2. Windows: Implicit"
+                        },
+                        if step2_ok {
+                            BadgeTone::Success
+                        } else {
+                            BadgeTone::Muted
+                        },
+                    );
+                    badge_pill(
+                        ui,
+                        if step3_ok {
+                            "3. Java 25: Instalat"
+                        } else {
+                            "3. Java 25: Neinstalat"
+                        },
+                        if step3_ok {
+                            BadgeTone::Success
+                        } else {
+                            BadgeTone::Muted
+                        },
+                    );
+                    badge_pill(
+                        ui,
+                        if step4_ok {
+                            "4. Game Mode: Activ"
+                        } else {
+                            "4. Game Mode: Oprit"
+                        },
+                        if step4_ok {
+                            BadgeTone::Cyan
+                        } else {
+                            BadgeTone::Muted
+                        },
+                    );
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 4. Hardware summary tiles
+            tip_card(ui, false, |ui| {
+                ui.label(display_text("Hardware detectat automat", 16.0).color(VIOLET_2));
+                ui.add_space(6.0);
+
+                let ram_gb = (self.sys_info.total_ram_mb as f64 / 1024.0).round() as u64;
+                let rec_ram_gb =
+                    compute_recommended_ram_mb(self.sys_info.total_ram_mb) as f64 / 1024.0;
+                let launcher_text = if self.selected_launcher().detected_on_disk {
+                    format!("{} (Detectat)", self.selected_launcher().kind.display_name())
+                } else {
+                    "Selectează din tab-ul 3".into()
+                };
+
+                ui.columns(2, |cols| {
+                    slot_tile(&mut cols[0], "PROCESOR (CPU)", &self.sys_info.cpu_model, INK);
+                    slot_tile(&mut cols[1], "PLACĂ VIDEO (GPU)", &self.sys_info.gpu_model, CYAN);
+                });
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    slot_tile(
+                        &mut cols[0],
+                        "MEMORIE RAM",
+                        &format!("{} GB total (recomandat MC: {:.0} GB)", ram_gb, rec_ram_gb),
+                        SUCCESS,
+                    );
+                    slot_tile(&mut cols[1], "LAUNCHER MINECRAFT", &launcher_text, VIOLET_2);
+                });
+
+                ui.add_space(6.0);
+                ui.collapsing("Detalii tehnice sistem", |ui| {
+                    egui::Grid::new("hw_details_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Sistem de operare:").color(INK_3));
+                            ui.label(format!(
+                                "{} (build {})",
+                                self.sys_info.os_name, self.sys_info.os_build
+                            ));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Topologie CPU:").color(INK_3));
+                            ui.label(self.sys_info.cpu_topology_summary());
+                            ui.end_row();
+
+                            ui.label(RichText::new("RAM disponibil:").color(INK_3));
+                            ui.label(format!(
+                                "{} MB din {} MB",
+                                self.sys_info.available_ram_mb, self.sys_info.total_ram_mb
+                            ));
+                            ui.end_row();
+
+                            ui.label(RichText::new("GPU Vendor / VRAM:").color(INK_3));
+                            let vram_str = if self.sys_info.gpu_vram_mb > 0 {
+                                format!(" ({} MB VRAM)", self.sys_info.gpu_vram_mb)
+                            } else {
+                                String::new()
+                            };
+                            ui.label(format!(
+                                "{}{}",
+                                self.sys_info.gpu_vendor.label(),
+                                vram_str
+                            ));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Ecran tactil:").color(INK_3));
+                            ui.label(if self.sys_info.has_touchscreen {
+                                "Da (optimizările touch sunt sărite automat)"
+                            } else {
+                                "Nu"
+                            });
+                            ui.end_row();
+                        });
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 5. Hardware-variance transparency note
+            warning_tip_card(ui, |ui| {
+                ui.label(
+                    RichText::new("Notă privind diferențele de hardware și reversibilitate")
+                        .strong()
+                        .color(WARNING),
+                );
+                ui.label(
+                    RichText::new(
+                        "Rezultatele depind de hardware, drivere și starea sistemului Windows. Fiecare modificare salvează backup automat și poate fi anulată individual sau global din butonul „Revenire totală la original”.",
+                    )
+                    .size(12.0)
+                    .color(INK_2),
+                );
+            });
+        });
+    }
+
+    fn render_tweaks_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(display_text("2. Optimizări Windows 10/11 (reversibile)", 22.0).color(INK));
+        ui.label(
+            RichText::new(
+                "Fiecare optimizare salvează automat valoarea originală din sistem înainte de aplicare.",
+            )
+            .color(INK_2),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if pixel_button(ui, "Aplică toate recomandările", PixelBtnKind::Primary).clicked() {
+                self.apply_recommended_tweaks();
+            }
+
+            if pixel_button(
+                ui,
+                "Activează toate (inclusiv avansate)",
+                PixelBtnKind::Stone,
+            )
+            .clicked()
+            {
+                self.apply_all_applicable_tweaks();
+            }
+
+            if pixel_button(ui, "Revenire totală la original", PixelBtnKind::Danger).clicked() {
+                self.revert_everything_to_original();
+            }
+
+            ui.separator();
+            ui.label(RichText::new("Caută:").color(INK_2));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .desired_width(180.0)
+                    .hint_text("ex. NVIDIA, FPS, OneDrive..."),
+            );
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.selected_category.is_none(), "Toate")
+                .clicked()
+            {
+                self.selected_category = None;
+            }
+            for cat in TweakCategory::ALL {
+                let is_sel = self.selected_category == Some(*cat);
+                if ui.selectable_label(is_sel, cat.label_ro()).clicked() {
+                    self.selected_category = Some(*cat);
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        let query = self.search_query.trim().to_ascii_lowercase();
+        let tweaks = all_tweaks();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for tweak in tweaks {
+                if let Some(cat) = self.selected_category {
+                    if tweak.category != cat {
+                        continue;
+                    }
+                }
+                if !query.is_empty()
+                    && !tweak.name_ro.to_ascii_lowercase().contains(&query)
+                    && !tweak.description_ro.to_ascii_lowercase().contains(&query)
+                {
+                    continue;
+                }
+
+                let is_applied = self.backup_state.is_tweak_applied(tweak.id);
+                let (applicable, skip_reason) = tweak.applicability(&self.sys_info);
+
+                tip_card(ui, false, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tweak.name_ro).strong().size(14.0).color(INK));
+
+                        let risk_tone = match tweak.risk {
+                            RiskLevel::Safe => BadgeTone::Success,
+                            RiskLevel::Moderate => BadgeTone::Warning,
+                            RiskLevel::Caution => BadgeTone::Danger,
+                        };
+                        badge_pill(ui, tweak.risk.label_ro(), risk_tone);
+
+                        if tweak.recommended {
+                            badge_pill(ui, "Recomandat", BadgeTone::Violet);
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if is_applied {
+                                if pixel_button(ui, "Dezactivează (Revino)", PixelBtnKind::Stone)
+                                    .clicked()
+                                    && self.guard_can_modify()
+                                {
+                                    match revert_tweak(tweak.id, &mut self.backup_state) {
+                                        Ok(msg) => {
+                                            self.save_backups();
+                                            self.push_status(msg);
+                                            self.send_telemetry_if_consented();
+                                        }
+                                        Err(e) => self.push_status(format!("Eroare: {}", e)),
+                                    }
+                                }
+                                badge_pill(ui, "Activ", BadgeTone::Success);
+                            } else {
+                                ui.add_enabled_ui(applicable, |ui| {
+                                    if pixel_button(ui, "Aplică", PixelBtnKind::Primary).clicked()
+                                        && self.guard_can_modify()
+                                    {
+                                        match apply_tweak(
+                                            tweak.id,
+                                            &self.sys_info,
+                                            &mut self.backup_state,
+                                        ) {
+                                            Ok(msg) => {
+                                                self.save_backups();
+                                                self.push_status(msg);
+                                                self.send_telemetry_if_consented();
+                                            }
+                                            Err(e) => self.push_status(format!("Eroare: {}", e)),
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(tweak.description_ro).size(12.5).color(INK_2));
+
+                    if let Some(warn) = tweak.warning_ro {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(warn).size(12.0).color(WARNING));
+                    }
+                    if let Some(reason) = skip_reason {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(reason).size(12.0).color(WARNING));
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn render_minecraft_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            display_text(
+                format!(
+                    "3. Minecraft, Java 25 & Fabric {} (MC {})",
+                    TARGET_FABRIC_LOADER, TARGET_MC_VERSION
+                ),
+                21.0,
+            )
+            .color(INK),
+        );
+        ui.label(
+            RichText::new(
+                "Totul este pre-selectat automat pentru PC-ul tău. Poți folosi configurarea rapidă sau poți ajusta detaliile din „Opțiuni avansate”.",
+            )
+            .color(INK_2),
+        );
+        ui.add_space(8.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // Step 1: Launcher
+            tip_card(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(display_text("Pasul 1. Launcher Minecraft", 16.0).color(VIOLET_2));
+                    if self.selected_launcher().detected_on_disk {
+                        badge_pill(ui, "Detectat automat", BadgeTone::Success);
+                    } else {
+                        badge_pill(ui, "Selectare manuală", BadgeTone::Warning);
+                    }
+                });
+                ui.add_space(6.0);
+
+                let current_name = self.selected_launcher().kind.display_name().to_string();
+                egui::ComboBox::from_label("Alege launcher-ul")
+                    .selected_text(&current_name)
+                    .width(300.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, item) in self.launchers.iter().enumerate() {
+                            let tag = if item.detected_on_disk {
+                                format!("{} [Detectat automat]", item.kind.display_name())
+                            } else {
+                                item.kind.display_name().to_string()
+                            };
+                            if ui
+                                .selectable_value(&mut self.selected_launcher_idx, idx, tag)
+                                .clicked()
+                            {
+                                self.custom_mc_dir =
+                                    item.game_dir.to_string_lossy().to_string();
+                            }
+                        }
+                    });
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&self.selected_launcher().note_ro)
+                        .size(12.0)
+                        .color(INK_2),
+                );
+
+                ui.add_space(4.0);
+                ui.collapsing("Opțiuni avansate (folder personalizat Minecraft)", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Folder joc:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_mc_dir)
+                                .desired_width(380.0),
+                        );
+                        #[cfg(windows)]
+                        if pixel_button(ui, "Alege folder...", PixelBtnKind::Stone).clicked() {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                self.custom_mc_dir = folder.to_string_lossy().to_string();
+                            }
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Step 2: Temurin Java 25, GPU Accel, Auto RAM & GC
+            tip_card(ui, false, |ui| {
+                let rec_ram = compute_recommended_ram_mb(self.sys_info.total_ram_mb);
+                let total_ram_gb = (self.sys_info.total_ram_mb as f64 / 1024.0).round() as u64;
+                let rec_ram_gb = (rec_ram as f64 / 1024.0).round() as u64;
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        display_text("Pasul 2. Java 25, Accelerare GPU & Memorie RAM", 16.0)
+                            .color(VIOLET_2),
+                    );
+                    if self.installed_javaw.is_some() {
+                        badge_pill(ui, "Java 25 instalat", BadgeTone::Success);
+                    } else {
+                        badge_pill(ui, "Neinstalat", BadgeTone::Warning);
+                    }
+                });
+                ui.add_space(6.0);
+
+                ui.columns(2, |cols| {
+                    slot_tile(
+                        &mut cols[0],
+                        "RAM ALOCAT MINECRAFT",
+                        &format!(
+                            "Recomandat automat: {} GB din {} GB",
+                            rec_ram_gb, total_ram_gb
+                        ),
+                        CYAN,
+                    );
+                    slot_tile(
+                        &mut cols[1],
+                        "MOTOR MEMORIE (GC)",
+                        &format!("Recomandat: {}", short_gc_label(self.gc_mode)),
+                        VIOLET_2,
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Status Java 25: {}", self.java_release_label))
+                        .size(12.5)
+                        .color(INK_2),
+                );
+                if let Some(p) = &self.installed_javaw {
+                    ui.label(
+                        RichText::new(format!("Cale javaw.exe: {}", p.display()))
+                            .size(11.5)
+                            .color(SUCCESS),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let busy = self.busy_label.is_some();
+                    let resp = ui.add_enabled_ui(!busy, |ui| {
+                        pixel_button(
+                            ui,
+                            "Descarcă și configurează Java 25 + GPU High-Perf",
+                            PixelBtnKind::Primary,
+                        )
+                    });
+                    if resp.inner.clicked() {
+                        self.trigger_install_java(ui.ctx());
+                    }
+
+                    if self.installed_javaw.is_some()
+                        && pixel_button(
+                            ui,
+                            "Aplică profil Java + GPU pe launcher",
+                            PixelBtnKind::Stone,
+                        )
+                        .clicked()
+                    {
+                        self.apply_launcher_java_profile();
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.collapsing("Opțiuni avansate (RAM manual, Garbage Collector și argumente JVM)", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Memorie alocată Minecraft (-Xmx):");
+                        ui.add(egui::Slider::new(&mut self.ram_mb, 2048..=12288).suffix(" MB"));
+                        if pixel_button(
+                            ui,
+                            &format!("Recomandat ({} MB)", rec_ram),
+                            PixelBtnKind::Stone,
+                        )
+                        .clicked()
+                        {
+                            self.ram_mb = rec_ram;
+                        }
+                    });
+                    ui.radio_value(&mut self.gc_mode, GcMode::G1Gc, GcMode::G1Gc.label_ro());
+                    ui.radio_value(
+                        &mut self.gc_mode,
+                        GcMode::GenerationalZgc,
+                        GcMode::GenerationalZgc.label_ro(),
+                    );
+                    let mut jvm_preview = build_jvm_args(self.ram_mb, self.gc_mode);
+                    ui.label(
+                        RichText::new(
+                            "Argumente JVM generate (poți copia pentru clienți cu profil blocat):",
+                        )
+                        .size(12.0)
+                        .color(INK_3),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut jvm_preview)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .interactive(false),
+                    );
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Step 3: Fabric 26.3 & Curated Performance Mods
+            tip_card(ui, false, |ui| {
+                let enabled_mods = self.curated_mods.iter().filter(|m| m.enabled).count();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        display_text(
+                            format!(
+                                "Pasul 3. Fabric {} (MC {}) & Moduri de Performanță",
+                                TARGET_FABRIC_LOADER, TARGET_MC_VERSION
+                            ),
+                            16.0,
+                        )
+                        .color(VIOLET_2),
+                    );
+                    badge_pill(
+                        ui,
+                        &format!("{}/{} selectate", enabled_mods, self.curated_mods.len()),
+                        BadgeTone::Cyan,
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Toate cele 20 de moduri sunt verificate pentru Fabric 26.3 (inclusiv crppackoptimizer 1.2.0) și descărcate oficial cu verificare strictă SHA-256 și SHA-512. ImmediatelyFast și EntityCulling sunt excluse permanent pentru compatibilitate.",
+                    )
+                    .size(12.5)
+                    .color(INK_2),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    let busy = self.busy_label.is_some();
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            pixel_button(
+                                ui,
+                                &format!(
+                                    "Instalează Fabric {} (MC {})",
+                                    TARGET_FABRIC_LOADER, TARGET_MC_VERSION
+                                ),
+                                PixelBtnKind::Primary,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.trigger_install_fabric(ui.ctx());
+                    }
+
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            pixel_button(ui, "Instalează modurile de performanță", PixelBtnKind::Primary)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.trigger_install_mods(ui.ctx());
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.collapsing("Opțiuni avansate (lista completă a celor 20 de moduri)", |ui| {
+                    for m in &mut self.curated_mods {
+                        ui.checkbox(
+                            &mut m.enabled,
+                            format!(
+                                "{} ({}) - {}",
+                                m.display_name, m.version_label, m.description_ro
+                            ),
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Step 4: Balanced options.txt & Sodium Presets
+            tip_card(ui, false, |ui| {
+                let auto_tier = recommended_preset_for_ram(self.sys_info.total_ram_mb);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        display_text(
+                            "Pasul 4. Preset grafic echilibrat (options.txt și Sodium)",
+                            16.0,
+                        )
+                        .color(VIOLET_2),
+                    );
+                    badge_pill(ui, "Recomandat pentru PC-ul tău", BadgeTone::Violet);
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Păstrează tastele, sensibilitatea și limba ta. Distanța de randare rămâne jucabilă (8-12 chunks, niciodată 2 chunks), iar fișierele originale primesc backup automat.",
+                    )
+                    .size(12.5)
+                    .color(INK_2),
+                );
+                ui.add_space(6.0);
+
+                for tier in PresetTier::ALL {
+                    let label = if *tier == auto_tier {
+                        format!("{} [Recomandat pentru PC-ul tău]", tier.label_ro())
+                    } else {
+                        tier.label_ro().to_string()
+                    };
+                    ui.radio_value(&mut self.preset_tier, *tier, label);
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if pixel_button(ui, "Aplică presetul grafic selectat", PixelBtnKind::Primary)
+                        .clicked()
+                    {
+                        self.apply_mc_preset();
+                    }
+                    if pixel_button(
+                        ui,
+                        "Restaurează options.txt / Sodium original",
+                        PixelBtnKind::Stone,
+                    )
+                    .clicked()
+                    {
+                        self.restore_mc_preset();
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_gamemode_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(display_text("4. Game Mode cu suport CPU hibrid (P-core / E-core)", 21.0).color(INK));
+        ui.add_space(8.0);
+
+        tip_card(ui, true, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if self.game_mode.active {
+                    if pixel_button_sized(
+                        ui,
+                        "Oprește Game Mode și restaurează",
+                        PixelBtnKind::Danger,
+                        Vec2::new(260.0, 42.0),
+                        14.5,
+                    )
+                    .clicked()
+                    {
+                        self.toggle_game_mode();
+                    }
+
+                    if pixel_button(ui, "Re-aplică P-core pe Minecraft pornit", PixelBtnKind::Stone)
+                        .clicked()
+                    {
+                        self.refresh_game_mode_pinning();
+                    }
+                } else if pixel_button_sized(
+                    ui,
+                    "Activează Game Mode",
+                    PixelBtnKind::Primary,
+                    Vec2::new(240.0, 42.0),
+                    15.0,
+                )
+                .clicked()
+                {
+                    self.toggle_game_mode();
+                }
+            });
+
+            ui.add_space(8.0);
+            if self.sys_info.hybrid_cpu.is_hybrid {
+                ui.label(
+                    RichText::new(format!(
+                        "Procesor hibrid detectat: {} fire P-core (alocate către Minecraft javaw.exe) și {} fire E-core (pentru aplicațiile din fundal).",
+                        self.sys_info.hybrid_cpu.p_core_logical_count,
+                        self.sys_info.hybrid_cpu.e_core_logical_count
+                    ))
+                    .color(SUCCESS),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Procesor uniform detectat: Game Mode va seta prioritate ridicată pentru Minecraft, va optimiza planul de alimentare și va elibera RAM-ul inactiv.",
+                    )
+                    .color(INK_2),
+                );
+            }
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Toate modificările Game Mode (plan alimentare, timer 1ms, prioritate și afinitate CPU) sunt restaurate automat la oprire sau la închiderea aplicației.",
+                )
+                .size(12.0)
+                .color(INK_3),
+            );
+
+            if let Some(rep) = &self.last_gamemode_report {
+                ui.add_space(6.0);
+                ui.label(RichText::new(&rep.summary_ro).size(12.5).color(CYAN));
+            }
+        });
+
+        ui.add_space(10.0);
+
+        tip_card(ui, false, |ui| {
+            ui.label(
+                display_text(
+                    "Aplicații de fundal care pot fi închise la pornirea Game Mode",
+                    15.5,
+                )
+                .color(VIOLET_2),
+            );
+            ui.label(
+                RichText::new(
+                    "Procesele critice Windows și Minecraft (javaw.exe) sunt protejate permanent și nu vor fi închise niciodată. Discord și Steam sunt debifate implicit.",
+                )
+                .size(12.0)
+                .color(INK_2),
+            );
+            ui.add_space(6.0);
+
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for cand in &mut self.close_candidates {
+                    ui.checkbox(
+                        &mut cand.enabled,
+                        format!("{} ({})", cand.label_ro, cand.process_name),
+                    );
+                }
+            });
+        });
+    }
+
+    fn render_cleaner_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(display_text("5. Curățare Sigură Minecraft", 22.0).color(INK));
+        ui.add_space(8.0);
+
+        tip_card(ui, true, |ui| {
+            badge_pill(ui, "GARANȚIE DE SIGURANȚĂ", BadgeTone::Success);
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Curățarea NU atinge niciodată lumile tale (saves/), conturile, pozele (screenshots/), lista de servere (servers.dat), tastele și setările (options.txt), folderul config/, modurile sau resource pack-urile.",
+                )
+                .color(INK),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Folder analizat: {}", self.custom_mc_dir))
+                    .size(12.0)
+                    .color(INK_2),
+            );
+            ui.add_space(8.0);
+
+            if pixel_button(
+                ui,
+                "Scanează fișierele temporare (fără ștergere)",
+                PixelBtnKind::Primary,
+            )
+            .clicked()
+            {
+                let mc_dir = self.current_mc_dir();
+                let preview = scan_cleanable(&mc_dir);
+                self.push_status(format!(
+                    "Scanare finalizată: {} fișiere temporare ({}).",
+                    preview.candidates.len(),
+                    format_bytes_human(preview.total_bytes)
+                ));
+                self.clean_preview = Some(preview);
+            }
+        });
+
+        ui.add_space(10.0);
+
+        if let Some(preview) = self.clean_preview.clone() {
+            tip_card(ui, false, |ui| {
+                ui.label(
+                    display_text(
+                        format!(
+                            "Spațiu total care poate fi eliberat: {} ({} fișiere)",
+                            format_bytes_human(preview.total_bytes),
+                            preview.candidates.len()
+                        ),
+                        16.0,
+                    )
+                    .color(CYAN),
+                );
+                ui.add_space(6.0);
+
+                ui.checkbox(
+                    &mut self.clean_old_logs,
+                    format!(
+                        "{}: {} fișiere ({})",
+                        CleanCategory::OldLogs.label_ro(),
+                        preview.count_for(CleanCategory::OldLogs),
+                        format_bytes_human(preview.bytes_for(CleanCategory::OldLogs))
+                    ),
+                );
+                ui.checkbox(
+                    &mut self.clean_crash_reports,
+                    format!(
+                        "{}: {} fișiere ({})",
+                        CleanCategory::CrashReports.label_ro(),
+                        preview.count_for(CleanCategory::CrashReports),
+                        format_bytes_human(preview.bytes_for(CleanCategory::CrashReports))
+                    ),
+                );
+                ui.checkbox(
+                    &mut self.clean_fabric_cache,
+                    format!(
+                        "{}: {} fișiere ({})",
+                        CleanCategory::FabricRemapCache.label_ro(),
+                        preview.count_for(CleanCategory::FabricRemapCache),
+                        format_bytes_human(preview.bytes_for(CleanCategory::FabricRemapCache))
+                    ),
+                );
+                ui.checkbox(
+                    &mut self.clean_web_cache,
+                    format!(
+                        "{}: {} fișiere ({})",
+                        CleanCategory::LauncherWebCache.label_ro(),
+                        preview.count_for(CleanCategory::LauncherWebCache),
+                        format_bytes_human(preview.bytes_for(CleanCategory::LauncherWebCache))
+                    ),
+                );
+
+                ui.add_space(10.0);
+                if pixel_button(ui, "Curăță categoriile bifate", PixelBtnKind::Primary).clicked() {
+                    self.execute_safe_clean(&preview);
+                }
+            });
+        }
+    }
+
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(display_text("6. Cont, Backup-uri & Setări", 22.0).color(INK));
+        ui.add_space(8.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // Account & Telemetry Consent card
+            tip_card(ui, true, |ui| {
+                ui.label(display_text("Cont web Cartier RP (web.cartier-rp.com)", 16.0).color(VIOLET_2));
+                ui.add_space(6.0);
+
+                if let Some(sess) = self.session.clone() {
+                    ui.horizontal_wrapped(|ui| {
+                        badge_pill(
+                            ui,
+                            &format!("Conectat ca: {}", sess.user.display_label()),
+                            BadgeTone::Success,
+                        );
+                        if pixel_button(ui, "Deconectare", PixelBtnKind::Danger).clicked() {
+                            self.sign_out();
+                        }
+                        if pixel_button(ui, "Reia prezentarea de pornire", PixelBtnKind::Stone)
+                            .clicked()
+                        {
+                            self.onboarding_state.completed = false;
+                            self.onboarding_step = 0;
+                            self.onboarding_hw_ack = false;
+                            self.persist_onboarding();
+                            self.push_status("Prezentarea de pornire a fost repornită.");
+                        }
+                    });
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Consimțământ explicit pentru telemetrie și diagnostic")
+                        .strong()
+                        .size(13.0)
+                        .color(INK),
+                );
+                ui.label(
+                    RichText::new(
+                        "Cu acordul tău explicit, aplicația trimite către web.cartier-rp.com (exclusiv HTTPS) doar informații tehnice de suport: versiunea Windows, modelul CPU/GPU, nuclee P/E, RAM total, launcher-ul selectat, versiunea Java, lista optimizărilor active și un hash SHA-256 hardware ireversibil. Nu colectăm fișiere personale sau parole.",
+                    )
+                    .size(12.0)
+                    .color(INK_2),
+                );
+
+                let prev_consent = self.consent_checkbox;
+                ui.checkbox(
+                    &mut self.consent_checkbox,
+                    "Sunt de acord cu trimiterea datelor tehnice de telemetrie și accept politica de confidențialitate Cartier RP.",
+                );
+                if self.consent_checkbox != prev_consent {
+                    if let Some(sess) = &mut self.session {
+                        sess.consent_accepted = self.consent_checkbox;
+                        sess.consent_accepted_at = if self.consent_checkbox {
+                            Some(Utc::now())
+                        } else {
+                            None
+                        };
+                        let _ = save_session(&self.paths.session_file, sess);
+                    }
+                    if self.consent_checkbox {
+                        self.send_telemetry_if_consented();
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Updates card
+            tip_card(ui, false, |ui| {
+                ui.label(
+                    display_text("Actualizări aplicație (GitHub Releases)", 16.0).color(VIOLET_2),
+                );
+                ui.label(
+                    RichText::new(format!("Versiune curentă: v{}", env!("CARGO_PKG_VERSION")))
+                        .color(INK_2),
+                );
+                ui.add_space(6.0);
+
+                if let Some(upd) = self.available_update.clone() {
+                    ui.label(
+                        RichText::new(format!(
+                            "Este disponibilă versiunea {}!",
+                            upd.latest_version
+                        ))
+                        .strong()
+                        .color(SUCCESS),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let busy = self.busy_label.is_some();
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                pixel_button(
+                                    ui,
+                                    "Descarcă, verifică SHA-256 și actualizează acum",
+                                    PixelBtnKind::Primary,
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.busy_label =
+                                Some("Se descarcă și verifică SHA-256 actualizarea...".into());
+                            let paths = self.paths.clone();
+                            let tx = self.tx.clone();
+                            let upd_dl = upd.clone();
+                            let egui_ctx = ui.ctx().clone();
+                            thread::spawn(move || {
+                                let res = download_verify_and_stage_update(&upd_dl, &paths)
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(BgEvent::UpdateReadyToInstall(res));
+                                egui_ctx.request_repaint();
+                            });
+                        }
+                        if pixel_button(ui, "Deschide pagina Release", PixelBtnKind::Stone)
+                            .clicked()
+                        {
+                            let _ = open::that(&upd.release_url);
+                        }
+                    });
+                } else {
+                    let busy = self.busy_label.is_some();
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            pixel_button(ui, "Verifică actualizări acum", PixelBtnKind::Stone)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.busy_label =
+                            Some("Se verifică ultimele versiuni pe GitHub...".into());
+                        let tx = self.tx.clone();
+                        let egui_ctx = ui.ctx().clone();
+                        thread::spawn(move || {
+                            let res = check_for_updates().map_err(|e| e.to_string());
+                            let _ = tx.send(BgEvent::UpdateChecked {
+                                result: res,
+                                manual: true,
+                            });
+                            egui_ctx.request_repaint();
+                        });
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Backups & System Restore card
+            tip_card(ui, false, |ui| {
+                ui.label(display_text("Backup-uri și Restaurare Sistem", 16.0).color(VIOLET_2));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Fișier stare backup: {}",
+                        self.paths.backup_state_file.display()
+                    ))
+                    .size(12.0)
+                    .color(INK_2),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Optimizări salvate cu snapshot original: {} | Fișiere Minecraft salvate: {}",
+                        self.backup_state.applied_tweak_ids().len(),
+                        self.backup_state.file_backups.len()
+                    ))
+                    .size(12.0)
+                    .color(INK_2),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if pixel_button(ui, "Deschide folderul de backup-uri", PixelBtnKind::Stone)
+                        .clicked()
+                    {
+                        let _ = open::that(&self.paths.backups_dir);
+                    }
+                    if pixel_button(
+                        ui,
+                        "Creează Punct de Restaurare Windows",
+                        PixelBtnKind::Stone,
+                    )
+                    .clicked()
+                    {
+                        self.trigger_restore_point(ui.ctx());
+                    }
+                    if pixel_button(ui, "Revenire totală la original", PixelBtnKind::Danger)
+                        .clicked()
+                    {
+                        self.revert_everything_to_original();
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Full Terms & Liability notice reader
+            tip_card(ui, false, |ui| {
+                ui.label(
+                    display_text(
+                        "Termeni de Utilizare, Exonerare de Răspundere (AS IS) & Licență",
+                        15.5,
+                    )
+                    .color(VIOLET_2),
+                );
+                ui.add_space(4.0);
+                if let Some(ts) = self.onboarding_state.terms_accepted_at {
+                    ui.label(
+                        RichText::new(format!(
+                            "Termeni versiunea {} acceptați la {} UTC.",
+                            self.onboarding_state.terms_version,
+                            ts.format("%Y-%m-%d %H:%M")
+                        ))
+                        .size(12.0)
+                        .color(SUCCESS),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.collapsing(
+                    "Citește textul complet al Termenilor de Utilizare și Exonerării de Răspundere",
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_terms_scroll")
+                            .max_height(200.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(TERMS_AND_LIABILITY_TEXT)
+                                        .size(11.5)
+                                        .color(INK_2),
+                                );
+                            });
+                    },
+                );
+            });
+
+            ui.add_space(8.0);
+
+            // Recent activity log
+            tip_card(ui, false, |ui| {
+                ui.label(display_text("Jurnal recent de activitate", 15.5).color(VIOLET_2));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                    for line in &self.status_log {
+                        ui.label(RichText::new(line).size(12.0).color(INK_2));
+                    }
+                });
+            });
+        });
+    }
+}
+
+fn render_home_step_box(
+    ui: &mut egui::Ui,
+    step_badge: &str,
+    title: &str,
+    done: bool,
+    desc: &str,
+) {
+    let border = if done { SUCCESS } else { LINE_STRONG };
+    egui::Frame::none()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0_f32, border))
+        .rounding(Rounding::ZERO)
+        .inner_margin(Margin::same(10.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                badge_pill(
+                    ui,
+                    step_badge,
+                    if done {
+                        BadgeTone::Success
+                    } else {
+                        BadgeTone::Violet
+                    },
+                );
+                ui.label(RichText::new(title).strong().color(INK));
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new(desc).size(12.0).color(INK_2));
+        });
+}
+
+fn recommended_gc_for_ram(total_ram_mb: u64) -> GcMode {
+    if total_ram_mb >= 16_384 {
+        GcMode::GenerationalZgc
+    } else {
+        GcMode::G1Gc
+    }
+}
+
+fn recommended_preset_for_ram(total_ram_mb: u64) -> PresetTier {
+    if total_ram_mb <= 8_192 {
+        PresetTier::LowEnd
+    } else if total_ram_mb <= 16_384 {
+        PresetTier::Balanced
+    } else {
+        PresetTier::HighEnd
+    }
+}
+
+fn short_gc_label(mode: GcMode) -> &'static str {
+    match mode {
+        GcMode::G1Gc => "G1GC (echilibrat RAM)",
+        GcMode::GenerationalZgc => "Generational ZGC (pauze minime)",
+    }
+}
+
+impl eframe::App for OptimizerApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_bg_events(ctx);
+
+        // GATE 1: Strict Website Account Login Gate (plus mandatory AS-IS Terms acceptance)
+        if self.session.is_none() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(GROUND).inner_margin(Margin::same(16.0)))
+                .show(ctx, |ui| {
+                    let latest = self.status_log.first().map(|s| s.as_str());
+                    let action = render_login_gate(
+                        ui,
+                        LoginGateView {
+                            brand_texture: self.brand_texture.as_ref(),
+                            pending_auth: self.pending_auth.as_ref(),
+                            busy_label: self.busy_label.as_deref(),
+                            latest_status: latest,
+                            session_notice: self.session_notice.as_deref(),
+                            available_update: self.available_update.as_ref(),
+                            terms_checked: &mut self.terms_checkbox,
+                            consent_checkbox: &mut self.consent_checkbox,
+                        },
+                    );
+                    match action {
+                        LoginGateAction::None => {}
+                        LoginGateAction::TermsAccepted => {
+                            self.onboarding_state.record_terms_accepted();
+                            self.persist_onboarding();
+                        }
+                        LoginGateAction::StartLogin => {
+                            self.trigger_device_login(ctx);
+                        }
+                        LoginGateAction::ReopenBrowser(url) => {
+                            let _ = open::that(&url);
+                        }
+                        LoginGateAction::CancelPending => {
+                            self.cancel_pending_auth();
+                            self.push_status("Conectarea a fost anulată.");
+                        }
+                        LoginGateAction::CopyCode(code) => {
+                            ui.output_mut(|o| o.copied_text = code);
+                            self.push_status("Codul de verificare a fost copiat în clipboard.");
+                        }
+                        LoginGateAction::OpenManualUrl => {
+                            let _ = open::that(MANUAL_AUTH_URL);
+                        }
+                        LoginGateAction::PollNow => {
+                            self.trigger_poll_now(true, ctx);
+                        }
+                        LoginGateAction::OpenReleaseUrl(url) => {
+                            let _ = open::that(&url);
+                        }
+                    }
+                });
+            return;
+        }
+
+        // GATE 2: Mandatory, Unskippable First-Time 6-Step Guided Presentation (and Terms check)
+        if !self.onboarding_state.is_onboarding_completed()
+            || !self.onboarding_state.is_terms_valid()
+        {
+            let user_label = self
+                .session
+                .as_ref()
+                .map(|s| s.user.display_label().to_string())
+                .unwrap_or_else(|| "Jucător Cartier RP".into());
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(GROUND).inner_margin(Margin::same(16.0)))
+                .show(ctx, |ui| {
+                    let mut terms_ok = self.onboarding_state.is_terms_valid();
+                    let action = render_onboarding_presentation(
+                        ui,
+                        OnboardingView {
+                            brand_texture: self.brand_texture.as_ref(),
+                            user_label: &user_label,
+                            step: &mut self.onboarding_step,
+                            hw_ack: &mut self.onboarding_hw_ack,
+                            terms_accepted: &mut terms_ok,
+                        },
+                    );
+                    match action {
+                        OnboardingAction::None => {}
+                        OnboardingAction::TermsAccepted => {
+                            self.onboarding_state.record_terms_accepted();
+                            self.terms_checkbox = true;
+                            self.persist_onboarding();
+                        }
+                        OnboardingAction::Complete => {
+                            if !self.onboarding_state.is_terms_valid() {
+                                self.onboarding_state.record_terms_accepted();
+                                self.terms_checkbox = true;
+                            }
+                            self.onboarding_state.record_onboarding_completed();
+                            self.persist_onboarding();
+                            self.active_tab = NavTab::Home;
+                            self.push_status(
+                                "Prezentarea inițială a fost finalizată. Bine ai venit în CRP-Optimizer!",
+                            );
+                        }
+                        OnboardingAction::SignOut => {
+                            self.sign_out();
+                        }
+                    }
+                });
+            return;
+        }
+
+        // UNLOCKED DASHBOARD (Session + Accepted Terms + Completed Onboarding)
+        self.render_top_bar(ctx);
+        self.render_sidebar(ctx);
+        self.render_status_bar(ctx);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(GROUND).inner_margin(Margin::same(16.0)))
+            .show(ctx, |ui| {
+                paint_night_field(ui);
+                match self.active_tab {
+                    NavTab::Home => self.render_home_tab(ui),
+                    NavTab::WindowsTweaks => self.render_tweaks_tab(ui),
+                    NavTab::Minecraft => self.render_minecraft_tab(ui),
+                    NavTab::GameMode => self.render_gamemode_tab(ui),
+                    NavTab::Cleaner => self.render_cleaner_tab(ui),
+                    NavTab::Settings => self.render_settings_tab(ui),
+                }
+            });
+    }
+}
+
+#[cfg(windows)]
+fn bring_app_window_to_foreground_os() {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    struct FindState {
+        target_pid: u32,
+        found_hwnd: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut FindState);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == state.target_pid && IsWindowVisible(hwnd) != 0 {
+            state.found_hwnd = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    unsafe {
+        let mut state = FindState {
+            target_pid: GetCurrentProcessId(),
+            found_hwnd: std::ptr::null_mut(),
+        };
+        EnumWindows(Some(enum_proc), (&mut state as *mut FindState) as LPARAM);
+        if !state.found_hwnd.is_null() {
+            if IsIconic(state.found_hwnd) != 0 {
+                ShowWindow(state.found_hwnd, SW_RESTORE);
+            }
+            BringWindowToTop(state.found_hwnd);
+            SetForegroundWindow(state.found_hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn bring_app_window_to_foreground_os() {}

@@ -1,0 +1,437 @@
+use serde::{Deserialize, Serialize};
+
+use crate::system::{GpuVendor, SystemInfo};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TweakCategory {
+    MemoryAndStorage,
+    GraphicsAndGaming,
+    NetworkAndLatency,
+    VisualsAndUi,
+    PrivacyAndTracking,
+    ServicesAndSystem,
+    Nvidia,
+}
+
+impl TweakCategory {
+    pub const ALL: &'static [TweakCategory] = &[
+        TweakCategory::GraphicsAndGaming,
+        TweakCategory::MemoryAndStorage,
+        TweakCategory::NetworkAndLatency,
+        TweakCategory::VisualsAndUi,
+        TweakCategory::PrivacyAndTracking,
+        TweakCategory::ServicesAndSystem,
+        TweakCategory::Nvidia,
+    ];
+
+    pub fn label_ro(&self) -> &'static str {
+        match self {
+            TweakCategory::GraphicsAndGaming => "Grafica si Gaming",
+            TweakCategory::MemoryAndStorage => "Memorie si Stocare",
+            TweakCategory::NetworkAndLatency => "Retea si Latenta",
+            TweakCategory::VisualsAndUi => "Interfata si Efecte",
+            TweakCategory::PrivacyAndTracking => "Confidentialitate",
+            TweakCategory::ServicesAndSystem => "Servicii si Sistem",
+            TweakCategory::Nvidia => "NVIDIA",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RiskLevel {
+    Safe,
+    Moderate,
+    Caution,
+}
+
+impl RiskLevel {
+    pub fn label_ro(&self) -> &'static str {
+        match self {
+            RiskLevel::Safe => "Sigur",
+            RiskLevel::Moderate => "Moderat",
+            RiskLevel::Caution => "Atentie",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TweakDef {
+    pub id: &'static str,
+    pub name_ro: &'static str,
+    pub description_ro: &'static str,
+    pub category: TweakCategory,
+    pub risk: RiskLevel,
+    pub recommended: bool,
+    pub warning_ro: Option<&'static str>,
+}
+
+impl TweakDef {
+    /// Checks if this tweak is applicable to the detected machine hardware.
+    pub fn applicability(&self, sys: &SystemInfo) -> (bool, Option<&'static str>) {
+        match self.id {
+            "disable_nvidia_telemetry" | "enhance_nvidia_privacy" => {
+                if sys.gpu_vendor == GpuVendor::Nvidia {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some("Disponibil doar pentru sisteme cu placa video NVIDIA."),
+                    )
+                }
+            }
+            "disable_touch_settings" => {
+                if sys.has_touchscreen {
+                    (
+                        false,
+                        Some("Ecran tactil detectat - optimizarea a fost sarita automat pentru a nu afecta touch-ul."),
+                    )
+                } else {
+                    (true, None)
+                }
+            }
+            _ => (true, None),
+        }
+    }
+}
+
+pub fn all_tweaks() -> Vec<TweakDef> {
+    vec![
+        // --- Memory & Storage ---
+        TweakDef {
+            id: "memory_paging",
+            name_ro: "Optimizare paginare memorie RAM",
+            description_ro: "Adapteaza managementul memoriei virtuale in functie de RAM-ul sistemului (nu dezactiveaza niciodata pagefile-ul; pe 16 GB+ pastreaza nucleul sistemului in RAM).",
+            category: TweakCategory::MemoryAndStorage,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "modern_memory_mgmt",
+            name_ro: "Management modern al memoriei Windows",
+            description_ro: "Regleaza serviciul SysMain (Superfetch) si comportamentul de preincarcare adaptiv: pe sisteme cu 16 GB+ reduce activitatea inutila pe SSD, iar pe laptopuri cu RAM redus mentine compresia sigura.",
+            category: TweakCategory::MemoryAndStorage,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "storage_memory_opt",
+            name_ro: "Optimizare stocare si acces NTFS",
+            description_ro: "Activeaza NTFS disablelastaccess si elimina scrierile inutile de tip prefetch pentru a reduce incarcarea SSD-ului in timpul jocului.",
+            category: TweakCategory::MemoryAndStorage,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+
+        // --- Graphics & Gaming ---
+        TweakDef {
+            id: "optimize_fps_input_lag",
+            name_ro: "Optimizare FPS si reducere input lag",
+            description_ro: "Activeaza Windows Game Mode, configureaza prioritatea MMCSS pentru jocuri (GPU Priority 8, Priority 6) si reduce limitarea de consum pentru procesele de gaming.",
+            category: TweakCategory::GraphicsAndGaming,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "optimize_graphics_latency",
+            name_ro: "Optimizare latenta prezentare grafica",
+            description_ro: "Dezactiveaza inregistrarea in fundal GameDVR / Xbox Game Bar si optimizeaza modul fullscreen DXGI pentru frame-time mai stabil.",
+            category: TweakCategory::GraphicsAndGaming,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "optimize_msi_interrupts",
+            name_ro: "Optimizare intreruperi MSI (GPU si placa de retea)",
+            description_ro: "Activeaza Message Signaled Interrupts (MSI) pentru placa video si adaptoarele de retea PCI compatibile pentru latenta mai mica.",
+            category: TweakCategory::GraphicsAndGaming,
+            risk: RiskLevel::Caution,
+            recommended: false,
+            warning_ro: Some("Atentie: necesita repornire PC. Pe sisteme foarte vechi cu drivere neactualizate poate necesita revenire la setarile originale."),
+        },
+
+        // --- Network & Latency ---
+        TweakDef {
+            id: "optimize_smb",
+            name_ro: "Optimizare protocol SMB",
+            description_ro: "Optimizeaza parametrii LanmanServer si LanmanWorkstation pentru transferuri de retea fara limitari artificiale de banda.",
+            category: TweakCategory::NetworkAndLatency,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_dynamic_interrupt_steering",
+            name_ro: "Dezactivare Dynamic Interrupt Steering",
+            description_ro: "Dezactiveaza moderarea intreruperilor pe adaptoarele de retea suportate pentru raspuns mai rapid al pachetelor de joc.",
+            category: TweakCategory::NetworkAndLatency,
+            risk: RiskLevel::Moderate,
+            recommended: false,
+            warning_ro: Some("Moderat: poate creste foarte usor utilizarea CPU pe conexiuni Gigabit la descarcari masive."),
+        },
+        TweakDef {
+            id: "maximize_nic_buffers",
+            name_ro: "Maximizare buffere Receive si Transmit (NIC)",
+            description_ro: "Seteaza bufferele de receptie si transmisie ale placii de retea la valoarea maxima suportata de driver pentru a preveni pierderea pachetelor.",
+            category: TweakCategory::NetworkAndLatency,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+
+        // --- Visuals & UI ---
+        TweakDef {
+            id: "visual_effects_performance",
+            name_ro: "Efecte vizuale pentru performanta",
+            description_ro: "Dezactiveaza animatiile lente ale ferestrelor si umbrele grele, pastrand fonturile clare (ClearType) si miniaturile imaginilor.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_transparency",
+            name_ro: "Dezactivare transparenta Windows",
+            description_ro: "Opreste efectele de transparenta Acrylic/Mica din bara de activitati si ferestre pentru a elibera resurse GPU.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_lock_screen_blur",
+            name_ro: "Dezactivare blur pe ecranul de blocare",
+            description_ro: "Elimina efectul de blur Acrylic de pe ecranul de autentificare Windows pentru pornire mai rapida.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "optimize_explorer",
+            name_ro: "Optimizare Windows Explorer",
+            description_ro: "Reduce intarzierea meniurilor (MenuShowDelay 20ms), deschide Explorer direct in This PC si ascunde reclamele furnizorilor cloud.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_shortcut_suffix",
+            name_ro: "Eliminare sufix \"- Shortcut\" la scurtaturi",
+            description_ro: "Elimina adaugarea automata a textului \"- Shortcut\" atunci cand creezi scurtaturi noi pe desktop sau in foldere.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "optimize_jpeg_wallpaper",
+            name_ro: "Calitate maxima JPEG pentru fundal (100%)",
+            description_ro: "Seteaza JPEGImportQuality la 100 astfel incat Windows sa nu mai comprime agresiv imaginile de fundal.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_live_tiles",
+            name_ro: "Dezactivare Live Tiles",
+            description_ro: "Opreste actualizarile in fundal ale placilor animate (Live Tiles) din meniul Start.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_my_people",
+            name_ro: "Dezactivare bara My People",
+            description_ro: "Ascunde si dezactiveaza modulul My People din bara de activitati Windows.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_focus_assist",
+            name_ro: "Dezactivare Windows Focus Assist",
+            description_ro: "Dezactiveaza regulile automate Focus Assist / Quiet Hours care pot intrerupe sau ascunde alerte in timpul jocului.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_sticky_keys",
+            name_ro: "Dezactivare Sticky Keys",
+            description_ro: "Opreste fereastra pop-up Sticky Keys atunci cand apesi rapid tasta Shift de 5 ori in Minecraft.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_ease_of_access",
+            name_ro: "Dezactivare ferestre pop-up Taste Accesibilitate",
+            description_ro: "Dezactiveaza doar declansarea accidentala din taste pentru Filter Keys, Toggle Keys si Mouse Keys, fara a afecta cititoarele de ecran.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_action_center",
+            name_ro: "Dezactivare Action Center",
+            description_ro: "Ascunde panoul Action Center din bara de activitati printr-o politica HKCU reversibila.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Caution,
+            recommended: false,
+            warning_ro: Some("Atentie: ascunde centrul de notificari si butoanele rapide din bara de jos pana la revenire."),
+        },
+        TweakDef {
+            id: "disable_notifications",
+            name_ro: "Dezactivare notificari Toast Windows",
+            description_ro: "Opreste notificarile pop-up Windows in timpul sesiunilor de joc.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Moderate,
+            recommended: false,
+            warning_ro: Some("Moderat: nu vei mai primi notificari desktop de la aplicatii Windows cat timp este activ."),
+        },
+        TweakDef {
+            id: "disable_touch_settings",
+            name_ro: "Dezactivare feedback si servicii Touch",
+            description_ro: "Dezactiveaza feedback-ul tactil inutil pe desktop-uri si laptopuri fara touchscreen (se sare automat daca ai ecran tactil).",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+
+        // --- Privacy & Tracking ---
+        TweakDef {
+            id: "reduce_ads_tracking",
+            name_ro: "Reducere reclame si urmarire Windows",
+            description_ro: "Dezactiveaza Advertising ID, sugestiile de aplicatii din ContentDeliveryManager si experientele personalizate bazate pe telemetrie.",
+            category: TweakCategory::PrivacyAndTracking,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "reduce_device_tracking",
+            name_ro: "Reducere telemetrie si diagnosticare dispozitiv",
+            description_ro: "Dezactiveaza serviciile DiagTrack si dmwappushservice, seteaza telemetria Windows la minim si opreste cererile de feedback.",
+            category: TweakCategory::PrivacyAndTracking,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "unlock_eu_privacy_mode",
+            name_ro: "Activare mod confidentialitate UE (fara Bing/Web Search)",
+            description_ro: "Dezactiveaza cautarea web Bing in meniul Start, sugestiile din caseta de cautare si functiile Cortana/Widget-uri promotionale.",
+            category: TweakCategory::PrivacyAndTracking,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+
+        // --- Services & System ---
+        TweakDef {
+            id: "disable_safe_services",
+            name_ro: "Dezactivare servicii Windows neesentiale sigure",
+            description_ro: "Dezactiveaza o lista stricta de servicii nefolosite in gaming (MapsBroker, WerSvc, RetailDemo, WalletService, RemoteRegistry, WMPNetworkSvc) cu backup complet.",
+            category: TweakCategory::ServicesAndSystem,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_fax",
+            name_ro: "Dezactivare serviciu Fax",
+            description_ro: "Dezactiveaza serviciul Windows Fax neutilizat pe sistemele moderne.",
+            category: TweakCategory::ServicesAndSystem,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_print_spooler",
+            name_ro: "Dezactivare Print Spooler (Imprimante)",
+            description_ro: "Opreste serviciul Print Spooler daca nu folosesti nicio imprimanta sau imprimanta PDF pe acest PC.",
+            category: TweakCategory::ServicesAndSystem,
+            risk: RiskLevel::Caution,
+            recommended: false,
+            warning_ro: Some("Atentie: imprimantele fizice si Microsoft Print to PDF nu vor functiona cat timp aceasta optiune este activa."),
+        },
+        TweakDef {
+            id: "disable_homegroup",
+            name_ro: "Dezactivare servicii HomeGroup",
+            description_ro: "Dezactiveaza serviciile vechi HomeGroupListener si HomeGroupProvider daca sunt prezente pe sistem.",
+            category: TweakCategory::ServicesAndSystem,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_mobility_center",
+            name_ro: "Dezactivare Windows Mobility Center",
+            description_ro: "Dezactiveaza utilitarul vechi Windows Mobility Center prin politica de sistem reversibila.",
+            category: TweakCategory::ServicesAndSystem,
+            risk: RiskLevel::Safe,
+            recommended: false,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_onedrive",
+            name_ro: "Oprire OneDrive in fundal si la pornire",
+            description_ro: "Opreste procesul OneDrive si dezactiveaza pornirea automata pentru a elimina lag-ul de retea si disc. NU sterge niciun fisier personal.",
+            category: TweakCategory::ServicesAndSystem,
+            risk: RiskLevel::Moderate,
+            recommended: false,
+            warning_ro: Some("Moderat: sincronizarea automata OneDrive va fi oprita pana la revenire. Fisierele tale raman intacte."),
+        },
+        TweakDef {
+            id: "optimize_browser_background",
+            name_ro: "Optimizare browsere in fundal (Chrome, Edge, Brave)",
+            description_ro: "Dezactiveaza rularea in fundal si Startup Boost dupa inchiderea ferestrelor pentru Chrome, Edge si Brave.",
+            category: TweakCategory::ServicesAndSystem,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_auto_updates",
+            name_ro: "Dezactivare actualizari automate Windows",
+            description_ro: "Seteaza Windows Update in modul manual pentru a preveni descarcarile si repornirile bruste in timpul jocului.",
+            category: TweakCategory::ServicesAndSystem,
+            risk: RiskLevel::Caution,
+            recommended: false,
+            warning_ro: Some("Atentie: actualizarile de securitate Windows nu se vor mai instala automat. Recomandam sa revii din cand in cand pentru update-uri de securitate."),
+        },
+
+        // --- NVIDIA ---
+        TweakDef {
+            id: "disable_nvidia_telemetry",
+            name_ro: "Dezactivare componente telemetrie NVIDIA",
+            description_ro: "Dezactiveaza serviciul NvTelemetryContainer si task-urile programate de raportare NVIDIA.",
+            category: TweakCategory::Nvidia,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "enhance_nvidia_privacy",
+            name_ro: "Imbunatatire confidentialitate NVIDIA",
+            description_ro: "Dezactiveaza colectarea de date de utilizare si consimtamantul de telemetrie din registrii driverului NVIDIA.",
+            category: TweakCategory::Nvidia,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+    ]
+}

@@ -1,0 +1,522 @@
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::security::{
+    build_strict_client, is_allowed_https_url, verify_sha256_bytes, verify_sha512_bytes,
+    DOWNLOAD_ALLOWED_HOSTS,
+};
+
+pub const TARGET_MC_VERSION: &str = "26.3";
+pub const TARGET_FABRIC_LOADER: &str = "0.20.1";
+
+/// Mods explicitly forbidden from installation due to known rendering/stability conflicts.
+pub const BLOCKED_MOD_SLUGS: &[&str] = &[
+    "immediatelyfast",
+    "immediately-fast",
+    "entityculling",
+    "entity-culling",
+];
+
+#[derive(Debug, Error)]
+pub enum ModInstallError {
+    #[error("Mod exclus din lista de compatibilitate: {0}")]
+    BlockedMod(String),
+    #[error("Nu s-a putut contacta serverul oficial de descărcare.")]
+    Network,
+    #[error("Verificarea integrității (SHA-256/SHA-512) a eșuat pentru {0}.")]
+    ChecksumFailed(String),
+    #[error("Eroare la scrierea fișierelor Minecraft: {0}")]
+    Io(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuratedMod {
+    pub slug: String,
+    pub display_name: String,
+    pub version_label: String,
+    pub description_ro: String,
+    pub filename: String,
+    pub download_url: String,
+    pub sha256: String,
+    pub sha512: String,
+    pub optional_low_ram: bool,
+    pub enabled: bool,
+}
+
+pub fn is_mod_blocked(slug_or_name: &str) -> bool {
+    let lower = slug_or_name.trim().to_ascii_lowercase();
+    BLOCKED_MOD_SLUGS
+        .iter()
+        .any(|blocked| lower == *blocked || lower.contains(blocked))
+}
+
+/// Returns the 20 verified Fabric 26.3 performance mods with pinned official URLs and
+/// SHA-256 / SHA-512 checksums. On laptops with <= 6 GB RAM, C2ME is unchecked by default
+/// to save memory while staying freely toggleable.
+pub fn curated_mods_for_system(total_ram_mb: u64) -> Vec<CuratedMod> {
+    let low_ram = total_ram_mb <= 6_144;
+    let mut mods = default_curated_mods();
+    if low_ram {
+        for m in &mut mods {
+            if m.optional_low_ram {
+                m.enabled = false;
+            }
+        }
+    }
+    mods
+}
+
+pub fn default_curated_mods() -> Vec<CuratedMod> {
+    vec![
+        CuratedMod {
+            slug: "crppackoptimizer".into(),
+            display_name: "CRP Pack Optimizer".into(),
+            version_label: "1.2.0".into(),
+            description_ro: "Mod oficial Cartier RP pentru încărcare rapidă și stabilă a texturilor și shaderelor.".into(),
+            filename: "crppackoptimizer-1.2.0.jar".into(),
+            download_url: "https://github.com/VgamerV3/crppackoptimizer/releases/download/v1.2.0/crppackoptimizer-1.2.0.jar".into(),
+            sha256: "19b2368ef1fb5a0147c96f74570f20169bdc9b7963ca2a3f1ffecb00443ffefd".into(),
+            sha512: "6d696c7bc3e562dc5dcf454f79d32e692b15956c09c7d9d8e48e3285441407862cca4819a1359f566a56bc3d6d11a3104d7d3aa96e760212743150738abeff53".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "fabric-api".into(),
+            display_name: "Fabric API".into(),
+            version_label: "0.168.0+26.3".into(),
+            description_ro: "Librăria de bază necesară pentru toate modurile Fabric 26.3.".into(),
+            filename: "fabric-api-0.168.0+26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/P7dR8mSH/versions/MkVuWdxf/fabric-api-0.168.0%2B26.3.jar".into(),
+            sha256: "74a96cedd1bf0a16a7e93912dfba4efda6f53e65954fe77b3d3b922a41b7f94f".into(),
+            sha512: "5637dc2caeb6b1c397340f8066b4ec3db442ba1b1a4801a10a8f76e9466b2fd7bae0da856fd7cc38d1f32d0b40d530e3e5b18395e4eb26f9f54c86089e771e21".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "sodium".into(),
+            display_name: "Sodium".into(),
+            version_label: "mc26.3-0.9.4-beta.2".into(),
+            description_ro: "Motor de randare modern pentru creșteri majore de FPS și frame-time stabil.".into(),
+            filename: "sodium-fabric-0.9.4-beta.2+mc26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/AANobbMI/versions/B2hHu7Uv/sodium-fabric-0.9.4-beta.2%2Bmc26.3.jar".into(),
+            sha256: "aaf60d3a2fd05afd3d5bf1f69c8d9b5e75d0728453a8063ac28a91bb66fbe2c7".into(),
+            sha512: "cddda6106e8bffe38497b8da399d21f5d698e339a4485bc80147ccd94db74eb711106ee82e2483947d3343c835597f20d58088433fffc98acc15ce6b6beb3ad7".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "sodium-extra".into(),
+            display_name: "Sodium Extra".into(),
+            version_label: "mc26.3-0.9.7-beta.2".into(),
+            description_ro: "Opțiuni grafice suplimentare pentru control fin asupra particulelor și animațiilor.".into(),
+            filename: "sodium-extra-fabric-0.9.7-beta.2+mc26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/PtjYWJkn/versions/9bFF8JOV/sodium-extra-fabric-0.9.7-beta.2%2Bmc26.3.jar".into(),
+            sha256: "339c179ba9b95132f3e7ccbb09d0cb4547b6fcb4bdcf62753b970778b593f764".into(),
+            sha512: "4e30a617603c9ca321f1913d7658890ab6096fd034777be2a4c7ab5c26fc9c4b2f6a7601dbc283b05a88f6484a694fd88a11c0360c220410bbb625a0034ec053".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "reeses-sodium-options".into(),
+            display_name: "Reese's Sodium Options".into(),
+            version_label: "mc26.3-2.2.7-beta.2".into(),
+            description_ro: "Interfață video mai curată și rapidă pentru setările Sodium.".into(),
+            filename: "reeses-sodium-options-fabric-2.2.7-beta.2+mc26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/Bh37bMuy/versions/TQxm7PK0/reeses-sodium-options-fabric-2.2.7-beta.2%2Bmc26.3.jar".into(),
+            sha256: "56ede6cda4e1ae4099c604916db619e9e45e355f867c2661a828aee3af26627f".into(),
+            sha512: "b64a56ce6411be4290ce3ddee7cb8a898f1ab4003ce78b329239d39d0e38ce118b006875b4af0f158d95d26d64692ff1fa9be0ad4e009ed167334efb8644b8a7".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "lithium".into(),
+            display_name: "Lithium".into(),
+            version_label: "mc26.3-0.26.5".into(),
+            description_ro: "Optimizează logica internă, fizica și chunk-urile fără a schimba comportamentul jocului.".into(),
+            filename: "lithium-fabric-0.26.5+mc26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/gvQqBUqZ/versions/rdd6X1L9/lithium-fabric-0.26.5%2Bmc26.3.jar".into(),
+            sha256: "167966ffe889a89c6d6a80fdf81db3d2ef515b201c5135e74c182a0b1feffe4d".into(),
+            sha512: "291b058673d634dca6cc64c1342923e75dfe9764e51ce82b778563f80627cf750510c2834cfa0480cfbb7d5b5b409627c27cc3113963955138caedb2e305d80f".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "ferrite-core".into(),
+            display_name: "FerriteCore".into(),
+            version_label: "9.0.0-fabric".into(),
+            description_ro: "Reduce semnificativ consumul de memorie RAM al clientului Minecraft (esențial pe 4-8 GB).".into(),
+            filename: "ferritecore-9.0.0-fabric.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/uXXizFIs/versions/d5ddUdiB/ferritecore-9.0.0-fabric.jar".into(),
+            sha256: "213966c72ed967acc7392beb28a866fba301ff56b9976c2e7801c2db7de6bf22".into(),
+            sha512: "d81fa97e11784c19d42f89c2f433831d007603dd7193cee45fa177e4a6a9c52b384b198586e04a0f7f63cd996fed713322578bde9a8db57e1188854ae5cbe584".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "modernfix-mvus".into(),
+            display_name: "ModernFix-mVUS".into(),
+            version_label: "5.27.21-build.1".into(),
+            description_ro: "Îmbunătățește timpul de pornire și managementul memoriei (versiune verificată 26.3).".into(),
+            filename: "modernfix-5.27.21-build.1.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/TjSm1wrD/versions/ZZxMH54x/modernfix-5.27.21-build.1.jar".into(),
+            sha256: "b9c2f7d7a7dfa48c37fc2178b37d8bd91e749b4d8b0339ffbf70d0ffe6d448b6".into(),
+            sha512: "fc1c157eebaf269b887083b8054d61f765cebfd04a7ef562b37364789024eb3f7d232a0f627802b9022bc987e92cc7a4e5f6e73f77483bcc63be59ecba72b2b7".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "moreculling".into(),
+            display_name: "More Culling".into(),
+            version_label: "1.9.2".into(),
+            description_ro: "Optimizează randarea fețelor blocurilor ascunse (frunze, rame, decorațiuni) fără să afecteze modelele 3D.".into(),
+            filename: "moreculling-fabric-26.3-1.9.2.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/51shyZVL/versions/loquqFkT/moreculling-fabric-26.3-1.9.2.jar".into(),
+            sha256: "6e5cd977c5c588e26535bc03d898c5d2ebd3c204c8b45e2677ffd40b98d8eb3b".into(),
+            sha512: "af1671ac30eee64bed3ef5eb874e71944ad6c41a084119d8416954bfedd969cfc2a10ae5760054e2f99ff3ad0fd57751f5248b046a20c3d71e49c7edcc03ca8a".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "badoptimizations".into(),
+            display_name: "BadOptimizations".into(),
+            version_label: "3.0.1".into(),
+            description_ro: "Micro-optimizări sigure pe CPU pentru HUD, particule și iluminare.".into(),
+            filename: "BadOptimizations-3.0.1-26.1-4.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/g96Z4WVZ/versions/J0NMnnFn/BadOptimizations-3.0.1-26.1-4.jar".into(),
+            sha256: "6dd8ef00b63328f73865a507c90cc99eb4c0963b372e57f9830739981b08abf5".into(),
+            sha512: "e3a467a36337421a54a94c6eee8fcde6a833ee25610861501bcf82742c82d5d1750b08d06d4b95152076e18adf1064cbad187be7c7928b761c0b8805a8cd6a86".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "krypton".into(),
+            display_name: "Krypton".into(),
+            version_label: "0.3.2".into(),
+            description_ro: "Optimizează stiva de rețea Netty și compresia pachetelor către server.".into(),
+            filename: "krypton-0.3.2.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/fQEb0iXm/versions/UugdIYJw/krypton-0.3.2.jar".into(),
+            sha256: "0b4a648b9c2f048247f849712aff58b2bac5b27b60c0072bb6bf493ad8b79fef".into(),
+            sha512: "d1d57ebd41395b75b01f130cd9503eb8d208212424a399ff9f367f50be8fbc1c6472442b33c686e777c3148f6a609520e8fb732c755157c358cb207fd4d1123a".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "packet-fixer".into(),
+            display_name: "Packet Fixer".into(),
+            version_label: "3.3.6".into(),
+            description_ro: "Mărește limitele de decodare pachete pentru a preveni deconectările pe servere complexe.".into(),
+            filename: "PacketFixer-fabric-3.3.6.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/c7m1mi73/versions/dTKbGYbb/PacketFixer-fabric-3.3.6.jar".into(),
+            sha256: "719eef9de881151ea2619c0a3099dc85117a312f44f144b141e157a8b41f17be".into(),
+            sha512: "8d3139b150ef591c62b086f553be212bc72eb4a32b0b1f8bb5cc069a9b79a85046d31b1147e5aaff23e4b69bb92c76445d41884657a7b652def25e2b73d61613".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "debugify".into(),
+            display_name: "Debugify".into(),
+            version_label: "26.3.0.0".into(),
+            description_ro: "Corectează bug-uri cunoscute de performanță și stabilitate din clientul Minecraft 26.3.".into(),
+            filename: "debugify-26.3.0.0.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/QwxR6Gcd/versions/FMaS2nZn/debugify-26.3.0.0.jar".into(),
+            sha256: "88c86804997207a6438782fe4d42467cc797bec7de6e6a051cf8e2026a828f63".into(),
+            sha512: "921a2f31531990df93af4099cd7bece26886b7fc38021642ae32032e435b8686a0ee208dba4eb1ed0057e6e0b3332f990fb77778781afccfe0e52d28dfb07c26".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "scalablelux".into(),
+            display_name: "ScalableLux".into(),
+            version_label: "0.3.0-alpha.0.7+26.3".into(),
+            description_ro: "Motor rapid de iluminare a chunk-urilor, elimină blocajele la actualizările de lumină.".into(),
+            filename: "ScalableLux-fabric-mc26.3-0.3.0-alpha.0.7-all.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/Ps1zyz6x/versions/Rk0njkTn/ScalableLux-fabric-mc26.3-0.3.0-alpha.0.7-all.jar".into(),
+            sha256: "d9f1f3d07fb6b62203e2105a33da9624776e88d50864dc6c43dcc1cac1e0f0ab".into(),
+            sha512: "22a176c9ef8b939b5692fb820e7b2f051fe8d35be3799aa27f352ffb24e3320db1463bcf5dce970d0e8a0d3cf09b7cf200b78476fb81556cb6c35f157bc616af".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "c2me-fabric".into(),
+            display_name: "C2ME (Chunk Engine)".into(),
+            version_label: "0.4.2-alpha.0.126+26.3".into(),
+            description_ro: "Accelerează încărcarea chunk-urilor multi-core (opțional pe laptopuri cu 4 GB RAM pentru a economisi ~40 MB).".into(),
+            filename: "c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/VSNURh3q/versions/uJXIGMNg/c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar".into(),
+            sha256: "1e86ebcb7faf27103d1b7dc796c0b1254c0e9fa896789a746e156ce16fa01afe".into(),
+            sha512: "7667ed154f2115ea8076e0a25c5850f8224c4cbe0e899f236f1cc0528a772fdb9bd0c870f065af973fcfe39ddcb1f90464cdf1ad9e2c84a30e7e5e08e730fec5".into(),
+            optional_low_ram: true,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "dynamic-fps".into(),
+            display_name: "Dynamic FPS".into(),
+            version_label: "3.11.11".into(),
+            description_ro: "Reduce încărcarea GPU/CPU când jocul este minimizat sau în fundal (laptopuri mai reci și mai silențioase).".into(),
+            filename: "dynamic-fps-3.11.11+minecraft-26.3.0-fabric.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/LQ3K71Q1/versions/czyFT0J7/dynamic-fps-3.11.11%2Bminecraft-26.3.0-fabric.jar".into(),
+            sha256: "fc1926f38bae5ef3342993670bec440344634023273635dd964ab292c1481a2a".into(),
+            sha512: "5f4c2ad222475af55b0607c866b0f71bb9cb5d6a1f374245f068b7e35ba29296ca4a78e45c885472e7d598144e01d673475d3aa1e297ad675f22f7235172a43b".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "language-reload".into(),
+            display_name: "Language Reload".into(),
+            version_label: "1.7.8+26.3".into(),
+            description_ro: "Schimbă limba jocului instantaneu fără să reîncarce tot pachetul de texturi.".into(),
+            filename: "language-reload-1.7.8+26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/uLbm7CG6/versions/QVn4cccd/language-reload-1.7.8%2B26.3.jar".into(),
+            sha256: "b40ae2cc0e06f222ef30ef3d3d9fb54d31c6ab137d650c3734609c4317b98986".into(),
+            sha512: "6366596875e9fa33b6b8119d08e5c18f3514662e319a735cedc8addb00bff4cf3179f3a33533b2070c1ddd776f23e6a5f22b69d0da0589f3091f0db9eead1d43".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "cloth-config".into(),
+            display_name: "Cloth Config API".into(),
+            version_label: "26.3.161+fabric".into(),
+            description_ro: "Dependință standard pentru meniurile de configurare ale modurilor.".into(),
+            filename: "cloth-config-fabric-26.3.161.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/9s6osm5g/versions/x10ElkQ0/cloth-config-fabric-26.3.161.jar".into(),
+            sha256: "fcc63f434593d996c601402e019476014ed9e7562acefd27f764ead740aef4a4".into(),
+            sha512: "6c258fd152cc37d54d08e39a28bcf1e0bf663079f5c49dcd38d4065d9ec74b902de0c65f2bcea0525ed35e4a25da76b0f4c5e88255799e3abca3426d838f86d5".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "modmenu".into(),
+            display_name: "Mod Menu".into(),
+            version_label: "21.0.2".into(),
+            description_ro: "Adaugă meniul de vizualizare și configurare a modurilor instalate.".into(),
+            filename: "modmenu-21.0.2.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/mOgUt4GM/versions/Gu63yAGP/modmenu-21.0.2.jar".into(),
+            sha256: "2c2d1f85f74658f550bf8940ff6625ae529a9dd9a780a2dde1149dc3832d16ef".into(),
+            sha512: "981670d772d33c463f817d7c93b2197ff3aad482a891795c12ce1d58f9415df436844f6ac8ebad48c15ec450e52c35964dd303aef8bcd53ff773104e0760688d".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "placeholder-api".into(),
+            display_name: "Text Placeholder API".into(),
+            version_label: "3.2.0+26.3".into(),
+            description_ro: "Dependință ușoară folosită de Mod Menu și interfețele Fabric.".into(),
+            filename: "placeholder-api-3.2.0+26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/eXts2L7r/versions/lXytLqWj/placeholder-api-3.2.0%2B26.3.jar".into(),
+            sha256: "d9a5351b42a8d79cfc2e7f2a471472f9e4dff3b13874c8d420dbb93600b91a85".into(),
+            sha512: "eb2bb31e51068aad2581b7864ea7b11b1209ba1c2b27551cd5837d9b312b818b73bb47c06374b46b99b73401c62c6b6c115f702c55aed6afd467ad8ad6448de4".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+    ]
+}
+
+/// Installs the official Fabric Loader 0.20.1 profile JSON for Minecraft 26.3 into
+/// `<mc_dir>/versions/fabric-loader-0.20.1-26.3/`.
+pub fn install_fabric_loader_profile(mc_dir: &Path) -> Result<String, ModInstallError> {
+    let url = format!(
+        "https://meta.fabricmc.net/v2/versions/loader/{}/{}/profile/json",
+        TARGET_MC_VERSION, TARGET_FABRIC_LOADER
+    );
+    let client =
+        build_strict_client(DOWNLOAD_ALLOWED_HOSTS, 30).map_err(|_| ModInstallError::Network)?;
+
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|_| ModInstallError::Network)?;
+    if !resp.status().is_success() {
+        return Err(ModInstallError::Network);
+    }
+
+    let profile_text = resp.text().map_err(|_| ModInstallError::Network)?;
+    let _: serde_json::Value =
+        serde_json::from_str(&profile_text).map_err(|_| ModInstallError::Network)?;
+
+    let version_id = format!(
+        "fabric-loader-{}-{}",
+        TARGET_FABRIC_LOADER, TARGET_MC_VERSION
+    );
+    let version_dir = mc_dir.join("versions").join(&version_id);
+    fs::create_dir_all(&version_dir).map_err(|e| ModInstallError::Io(e.to_string()))?;
+
+    let json_path = version_dir.join(format!("{}.json", version_id));
+    fs::write(&json_path, profile_text).map_err(|e| ModInstallError::Io(e.to_string()))?;
+
+    Ok(format!(
+        "Fabric Loader {} pentru Minecraft {} a fost instalat în {}.",
+        TARGET_FABRIC_LOADER,
+        TARGET_MC_VERSION,
+        version_dir.display()
+    ))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModInstallReport {
+    pub installed: Vec<String>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Downloads and strictly SHA-256 + SHA-512 verifies every selected pinned mod into `<mc_dir>/mods/`.
+pub fn install_curated_mods(
+    mc_dir: &Path,
+    mods: &[CuratedMod],
+) -> Result<ModInstallReport, ModInstallError> {
+    let mods_dir = mc_dir.join("mods");
+    fs::create_dir_all(&mods_dir).map_err(|e| ModInstallError::Io(e.to_string()))?;
+
+    let client =
+        build_strict_client(DOWNLOAD_ALLOWED_HOSTS, 60).map_err(|_| ModInstallError::Network)?;
+    let mut report = ModInstallReport::default();
+
+    for m in mods {
+        if !m.enabled {
+            continue;
+        }
+        if is_mod_blocked(&m.slug)
+            || is_mod_blocked(&m.display_name)
+            || is_mod_blocked(&m.filename)
+        {
+            return Err(ModInstallError::BlockedMod(m.display_name.clone()));
+        }
+        if !is_allowed_https_url(&m.download_url, DOWNLOAD_ALLOWED_HOSTS) {
+            report
+                .errors
+                .push(format!("{}: URL neautorizat.", m.display_name));
+            continue;
+        }
+
+        let safe_name = match sanitize_jar_filename(&m.filename) {
+            Ok(n) => n,
+            Err(e) => {
+                report.errors.push(format!("{}: {}", m.display_name, e));
+                continue;
+            }
+        };
+
+        let target_path = mods_dir.join(&safe_name);
+        // Skip re-downloading if already present with exact verified SHA-256
+        if target_path.exists() {
+            if let Ok(existing) = fs::read(&target_path) {
+                if verify_sha256_bytes(&existing, &m.sha256).is_ok()
+                    && verify_sha512_bytes(&existing, &m.sha512).is_ok()
+                {
+                    report
+                        .installed
+                        .push(format!("{} ({} - deja verificat)", m.display_name, safe_name));
+                    continue;
+                }
+            }
+        }
+
+        match client.get(&m.download_url).send() {
+            Ok(resp) if resp.status().is_success() => match resp.bytes() {
+                Ok(bytes) => {
+                    if verify_sha256_bytes(&bytes, &m.sha256).is_err()
+                        || verify_sha512_bytes(&bytes, &m.sha512).is_err()
+                    {
+                        report.errors.push(format!(
+                            "{}: verificarea SHA-256/SHA-512 a eșuat.",
+                            m.display_name
+                        ));
+                        continue;
+                    }
+                    if bytes.len() < 4 || &bytes[..4] != b"PK\x03\x04" {
+                        report
+                            .errors
+                            .push(format!("{}: fișier .jar invalid.", m.display_name));
+                        continue;
+                    }
+                    if let Err(e) = fs::write(&target_path, &bytes) {
+                        report.errors.push(format!("{}: {}", m.display_name, e));
+                    } else {
+                        report
+                            .installed
+                            .push(format!("{} ({})", m.display_name, safe_name));
+                    }
+                }
+                Err(_) => report
+                    .errors
+                    .push(format!("{}: eroare la descărcare.", m.display_name)),
+            },
+            _ => report
+                .errors
+                .push(format!("{}: serverul nu a răspuns.", m.display_name)),
+        }
+    }
+
+    Ok(report)
+}
+
+fn sanitize_jar_filename(raw: &str) -> Result<String, ModInstallError> {
+    let name = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| ModInstallError::Io("Nume de fișier .jar invalid.".into()))?;
+    if !name.ends_with(".jar") || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err(ModInstallError::Io("Nume de fișier .jar nesigur.".into()));
+    }
+    Ok(name.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curated_mod_list_has_20_verified_mods_and_excludes_blocked() {
+        let mods = default_curated_mods();
+        assert_eq!(mods.len(), 20);
+        for m in &mods {
+            assert!(!is_mod_blocked(&m.slug), "Blocked mod present: {}", m.slug);
+            assert!(
+                !is_mod_blocked(&m.display_name),
+                "Blocked mod present: {}",
+                m.display_name
+            );
+            assert!(
+                !is_mod_blocked(&m.filename),
+                "Blocked mod present: {}",
+                m.filename
+            );
+            assert!(
+                is_allowed_https_url(&m.download_url, DOWNLOAD_ALLOWED_HOSTS),
+                "Untrusted URL: {}",
+                m.download_url
+            );
+            assert_eq!(m.sha256.len(), 64);
+            assert_eq!(m.sha512.len(), 128);
+        }
+        assert!(is_mod_blocked("ImmediatelyFast"));
+        assert!(is_mod_blocked("immediatelyfast-1.3.0.jar"));
+        assert!(is_mod_blocked("entityculling"));
+        assert!(is_mod_blocked("EntityCulling-fabric.jar"));
+    }
+
+    #[test]
+    fn c2me_is_unchecked_by_default_on_4gb_laptops() {
+        let low_ram_mods = curated_mods_for_system(4096);
+        let c2me_low = low_ram_mods
+            .iter()
+            .find(|m| m.slug == "c2me-fabric")
+            .unwrap();
+        assert!(!c2me_low.enabled);
+
+        let high_ram_mods = curated_mods_for_system(16384);
+        let c2me_high = high_ram_mods
+            .iter()
+            .find(|m| m.slug == "c2me-fabric")
+            .unwrap();
+        assert!(c2me_high.enabled);
+    }
+
+    #[test]
+    fn sanitize_jar_filename_rejects_non_jar() {
+        assert!(sanitize_jar_filename("sodium-fabric-0.9.4-beta.2+mc26.3.jar").is_ok());
+        assert!(sanitize_jar_filename("not_a_jar.exe").is_err());
+    }
+}

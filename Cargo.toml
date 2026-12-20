@@ -1,0 +1,59 @@
+[package]
+name = "crp-optimizer"
+version = "1.0.0"
+edition = "2021"
+description = "Safe, reversible Windows 10/11 PC and Minecraft optimizer for Cartier RP"
+authors = ["Cartier RP <dev@cartier-rp.com>"]
+repository = "https://github.com/VgamerV3/CRP-Optimizer"
+license-file = "LICENSE"
+
+[[bin]]
+name = "crp-optimizer"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.29"
+png = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sha1 = "0.10"
+hex = "0.4"
+getrandom = "0.2"
+subtle = "2"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+open = "5"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sysinfo = "0.31"
+semver = "1"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+rfd = "0.15"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_Security_Cryptography",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Media",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,89 @@
+﻿========================================================================
+CRP-Optimizer - TERMENI DE UTILIZARE, EXONERARE DE RĂSPUNDERE ȘI LICENȚĂ
+CRP-Optimizer - TERMS OF USE, LIABILITY DISCLAIMER & VIEW-ONLY LICENSE
+Copyright (c) 2026 Cartier RP / VgamerV3. All Rights Reserved.
+========================================================================
+
+[RO] TERMENI DE UTILIZARE ȘI EXONERARE DE RĂSPUNDERE (AS IS)
+
+1. Furnizare „ca atare” (AS IS) fără garanții
+   Aplicația CRP-Optimizer este furnizată strict „ca atare” (AS IS) și
+   „în funcție de disponibilitate”, fără nicio garanție de niciun fel,
+   expresă sau implicită, incluzând fără limitare garanțiile implicite
+   de vandabilitate, adecvare pentru un anumit scop, compatibilitate
+   universală sau lipsă de erori ori încălcări ale drepturilor.
+
+2. Lipsa asumării răspunderii (Zero Liability)
+   În limita maximă permisă de legea aplicabilă, Cartier RP, VgamerV3
+   și contribuitorii nu își asumă nicio responsabilitate și nu pot fi
+   trași la răspundere pentru niciun fel de daune directe, indirecte,
+   incidentale, speciale, exemplare sau consecutive, inclusiv fără
+   limitare pierderi de date, erori ale sistemului de operare Windows,
+   probleme de regiștri, drivere, launcher-e sau jocuri, defecțiuni
+   hardware sau incompatibilități rezultate din instalarea, configurarea
+   ori utilizarea CRP-Optimizer.
+
+3. Utilizare pe propria răspundere și diferențe de hardware
+   Instalezi și utilizezi CRP-Optimizer strict pe propria răspundere.
+   Fiecare calculator sau laptop are o configurație diferită (procesor,
+   placă video, RAM, drivere, stare Windows, programe de fundal), astfel
+   încât nu se garantează un rezultat specific de FPS, latență sau
+   stabilitate pe orice sistem.
+
+4. Responsabilitatea copiilor de siguranță (Backup)
+   Deși aplicația salvează backup-uri automate pentru modificările pe
+   care le aplică și poate crea Puncte de Restaurare Windows, utilizatorul
+   rămâne singurul responsabil pentru efectuarea de copii de siguranță ale
+   fișierelor personale importante înainte de a modifica setările sistemului.
+
+5. Licență Source-Available View-Only
+   Codul sursă al CRP-Optimizer este public exclusiv pentru transparență
+   și inspecție de securitate. Fără acord scris prealabil din partea
+   Cartier RP / VgamerV3, sunt interzise copierea, reproducerea,
+   modificarea, crearea de lucrări derivate, redistribuirea sau utilizarea
+   codului ori a executabilelor în alte proiecte, aplicații sau servere.
+
+6. Clauză de salvgardare și separabilitate (UE / România)
+   Nimic din prezentul acord nu exclude și nu limitează drepturile
+   obligatorii care nu pot fi excluse legal conform legislației aplicabile
+   în Uniunea Europeană și România. Dacă o prevedere este considerată
+   inaplicabilă, celelalte prevederi rămân pe deplin valabile.
+
+------------------------------------------------------------------------
+
+[EN] TERMS OF USE, AS-IS DISCLAIMER & VIEW-ONLY LICENSE
+
+1. Provided "AS IS" Without Warranty
+   CRP-Optimizer is provided strictly "AS IS" and "AS AVAILABLE", without
+   warranty of any kind, express or implied, including but not limited to
+   implied warranties of merchantability, fitness for a particular purpose,
+   compatibility, or non-infringement.
+
+2. Zero Liability / No Responsibility
+   To the maximum extent permitted by applicable law, Cartier RP, VgamerV3,
+   and contributors accept no responsibility and zero liability for any
+   direct, indirect, incidental, special, exemplary, or consequential
+   damages, including without limitation data loss, Windows OS, registry,
+   driver, launcher, or game issues, hardware malfunction, or
+   incompatibility arising from installing or using CRP-Optimizer.
+
+3. Own Risk, Hardware Variance & Personal Backups
+   You install and use CRP-Optimizer strictly at your own risk. Every PC
+   or laptop has different hardware, drivers, and OS state; no specific
+   FPS, crash-fix, or stability result is guaranteed. You remain solely
+   responsible for backing up important personal files before making
+   system changes.
+
+4. Source-Available View-Only License
+   The source code is published strictly for public transparency and
+   security inspection. You may view the source code and run official
+   compiled releases on your own Windows machine for playing on Cartier RP.
+   Without prior written permission from Cartier RP / VgamerV3, you may
+   NOT copy, fork for reuse, modify, adapt, rebrand, sublicense, sell, or
+   redistribute the source code or binaries in whole or in part.
+
+5. Mandatory Law & Severability
+   Nothing in this agreement excludes or limits mandatory statutory rights
+   that cannot legally be excluded under applicable European Union or
+   Romanian law. If any clause is held unenforceable, the remaining
+   clauses remain in full force and effect.
