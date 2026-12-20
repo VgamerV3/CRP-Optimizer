@@ -25,6 +25,23 @@ pub const DOWNLOAD_ALLOWED_HOSTS: &[&str] = &[
     "maven.fabricmc.net",
 ];
 
+pub const DRIVER_ALLOWED_HOSTS: &[&str] = &[
+    "www.nvidia.com",
+    "gfwsl.geforce.com",
+    "us.download.nvidia.com",
+    "international.download.nvidia.com",
+    "uk.download.nvidia.com",
+    "eu.download.nvidia.com",
+    "download.nvidia.com",
+    "www.amd.com",
+    "drivers.amd.com",
+    "downloadmirror.intel.com",
+    "dsadata.intel.com",
+    "www.intel.com",
+];
+
+const DRIVER_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 #[derive(Debug, Error)]
 pub enum SecurityError {
     #[error("URL invalid sau nesecurizat (este permis doar HTTPS pe gazde verificate).")]
@@ -73,6 +90,40 @@ pub fn build_strict_client(allowed_hosts: &'static [&'static str], timeout_secs:
 
     Client::builder()
         .user_agent(APP_USER_AGENT)
+        .https_only(true)
+        .redirect(policy)
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|_| SecurityError::Network)
+}
+
+pub fn build_driver_client(timeout_secs: u64, browser_ua: bool) -> Result<Client, SecurityError> {
+    let policy = Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 6 {
+            return attempt.error("Prea multe redirectionari.");
+        }
+        let url = attempt.url();
+        if url.scheme() != "https" {
+            return attempt.error("Redirectionare nesecurizata blocata.");
+        }
+        let host_ok = url
+            .host_str()
+            .map(|h| DRIVER_ALLOWED_HOSTS.iter().any(|a| h.eq_ignore_ascii_case(a)))
+            .unwrap_or(false);
+        if !host_ok {
+            return attempt.error("Redirectionare catre o gazda neautorizata blocata.");
+        }
+        attempt.follow()
+    });
+
+    let ua = if browser_ua {
+        DRIVER_BROWSER_UA
+    } else {
+        APP_USER_AGENT
+    };
+
+    Client::builder()
+        .user_agent(ua)
         .https_only(true)
         .redirect(policy)
         .timeout(Duration::from_secs(timeout_secs))

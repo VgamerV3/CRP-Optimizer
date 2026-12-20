@@ -28,6 +28,11 @@ use crate::minecraft::mods::{
 };
 use crate::minecraft::presets::{apply_minecraft_presets, restore_minecraft_presets, PresetTier};
 use crate::paths::AppPaths;
+use crate::system::drivers::{
+    check_all_gpu_drivers, download_driver_package, is_intel_sodium_incompatible,
+    manual_portal_for_vendor, run_driver_installer, DriverCheckStatus, DriverPackage,
+    GpuDriverReport,
+};
 use crate::system::SystemInfo;
 use crate::tweaks::catalog::{all_tweaks, RiskLevel, TweakCategory};
 use crate::tweaks::{
@@ -136,6 +141,16 @@ enum BgEvent {
         label: String,
     },
     AutoSetupFinished(AutoSetupResult),
+    DriversChecked(Vec<GpuDriverReport>),
+    DriverInstallProgress {
+        adapter_name: String,
+        message: String,
+        fraction: f32,
+    },
+    DriverInstallFinished {
+        adapter_name: String,
+        result: Result<String, String>,
+    },
     RestorePointDone(Result<String, String>),
     JavaInstalled(Result<(PathBuf, String), String>),
     FabricInstalled(Result<String, String>),
@@ -169,9 +184,15 @@ pub struct OptimizerApp {
     consent_checkbox: bool,
 
     // One-click full auto-setup state
+    include_gpu_drivers_in_auto: bool,
     auto_setup_progress: Option<(u8, u8, String)>,
     auto_setup_summary: Option<Vec<String>>,
     auto_setup_warnings: Vec<String>,
+
+    // GPU Driver updater state
+    gpu_driver_reports: Vec<GpuDriverReport>,
+    drivers_checking: bool,
+    driver_install_progress: Option<(String, String, f32)>,
 
     // Tweaks view state
     selected_category: Option<TweakCategory>,
@@ -261,6 +282,19 @@ impl OptimizerApp {
             ctx_upd.request_repaint();
         });
 
+        // Non-blocking GPU driver check in background
+        let tx_drv = tx.clone();
+        let ctx_drv = cc.egui_ctx.clone();
+        let gpus_init = sys_info.gpus.clone();
+        let drivers_checking = !gpus_init.is_empty();
+        if drivers_checking {
+            thread::spawn(move || {
+                let reports = check_all_gpu_drivers(&gpus_init);
+                let _ = tx_drv.send(BgEvent::DriversChecked(reports));
+                ctx_drv.request_repaint();
+            });
+        }
+
         let curated_mods = curated_mods_for_system(sys_info.total_ram_mb);
         let app = Self {
             paths,
@@ -280,9 +314,13 @@ impl OptimizerApp {
             last_poll_at: None,
             poll_in_flight: false,
             consent_checkbox,
+            include_gpu_drivers_in_auto: true,
             auto_setup_progress: None,
             auto_setup_summary: None,
             auto_setup_warnings: Vec::new(),
+            gpu_driver_reports: Vec::new(),
+            drivers_checking,
+            driver_install_progress: None,
             selected_category: None,
             search_query: String::new(),
             game_mode: GameModeController::default(),
@@ -549,6 +587,43 @@ impl OptimizerApp {
                         "Configurarea automată completă s-a încheiat. PC-ul este pregătit pentru Cartier RP.",
                     );
                     self.send_telemetry_if_consented();
+                }
+                BgEvent::DriversChecked(reports) => {
+                    self.drivers_checking = false;
+                    let outdated_sodium = reports.iter().any(|r| r.sodium_incompatible);
+                    self.gpu_driver_reports = reports;
+                    if outdated_sodium {
+                        self.push_status(
+                            "Atenție: driverul Intel instalat este incompatibil cu Sodium (este necesar 10.18.10.5161 sau mai nou). Actualizează-l din pagina Acasă.",
+                        );
+                    }
+                }
+                BgEvent::DriverInstallProgress {
+                    adapter_name,
+                    message,
+                    fraction,
+                } => {
+                    self.busy_label = Some(format!("Driver GPU ({}): {}", adapter_name, message));
+                    self.driver_install_progress = Some((adapter_name, message, fraction));
+                }
+                BgEvent::DriverInstallFinished {
+                    adapter_name,
+                    result,
+                } => {
+                    self.busy_label = None;
+                    self.driver_install_progress = None;
+                    match result {
+                        Ok(msg) => {
+                            self.push_status(format!("Driver GPU ({}): {}", adapter_name, msg));
+                            self.trigger_driver_check(ctx);
+                        }
+                        Err(err) => {
+                            self.push_status(format!(
+                                "Driver GPU ({}): {}",
+                                adapter_name, err
+                            ));
+                        }
+                    }
                 }
                 BgEvent::RestorePointDone(res) => {
                     self.busy_label = None;
@@ -1032,7 +1107,95 @@ impl OptimizerApp {
         self.clean_preview = Some(scan_cleanable(&mc_dir));
     }
 
-    /// One-Click Full Automatic Setup running all 5 steps in a background worker thread.
+    fn trigger_driver_check(&mut self, ctx: &egui::Context) {
+        if self.drivers_checking || self.sys_info.gpus.is_empty() {
+            return;
+        }
+        self.drivers_checking = true;
+        let gpus = self.sys_info.gpus.clone();
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        thread::spawn(move || {
+            let reports = check_all_gpu_drivers(&gpus);
+            let _ = tx.send(BgEvent::DriversChecked(reports));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn trigger_driver_install(
+        &mut self,
+        ctx: &egui::Context,
+        adapter_name: String,
+        package: DriverPackage,
+    ) {
+        if !self.guard_can_modify() || self.busy_label.is_some() {
+            return;
+        }
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        self.driver_install_progress = Some((
+            adapter_name.clone(),
+            format!("Se pregătește descărcarea {}...", package.title),
+            0.02,
+        ));
+        self.busy_label = Some(format!("Driver GPU ({}): descărcare...", adapter_name));
+
+        thread::spawn(move || {
+            let mut last_pct: i32 = -1;
+            let adapter_dl = adapter_name.clone();
+            let tx_dl = tx.clone();
+            let ctx_dl = egui_ctx.clone();
+            let dl_res = download_driver_package(&package, &paths, |done, total| {
+                let (frac, label) = match total {
+                    Some(t) if t > 0 => {
+                        let f = (done as f32 / t as f32).clamp(0.0, 1.0);
+                        let mb_done = done as f64 / (1024.0 * 1024.0);
+                        let mb_tot = t as f64 / (1024.0 * 1024.0);
+                        (
+                            f * 0.85,
+                            format!("Se descarcă: {:.1} / {:.1} MB", mb_done, mb_tot),
+                        )
+                    }
+                    _ => {
+                        let mb_done = done as f64 / (1024.0 * 1024.0);
+                        (0.45, format!("Se descarcă: {:.1} MB", mb_done))
+                    }
+                };
+                let pct = (frac * 100.0) as i32;
+                if pct != last_pct {
+                    last_pct = pct;
+                    let _ = tx_dl.send(BgEvent::DriverInstallProgress {
+                        adapter_name: adapter_dl.clone(),
+                        message: label,
+                        fraction: frac,
+                    });
+                    ctx_dl.request_repaint();
+                }
+            });
+
+            let result = match dl_res {
+                Ok(exe_path) => {
+                    let _ = tx.send(BgEvent::DriverInstallProgress {
+                        adapter_name: adapter_name.clone(),
+                        message: format!("Se instalează {}...", package.title),
+                        fraction: 0.90,
+                    });
+                    egui_ctx.request_repaint();
+                    run_driver_installer(&exe_path, &package)
+                }
+                Err(e) => Err(e),
+            };
+
+            let _ = tx.send(BgEvent::DriverInstallFinished {
+                adapter_name,
+                result,
+            });
+            egui_ctx.request_repaint();
+        });
+    }
+
+    /// One-Click Full Automatic Setup running all 6 steps in a background worker thread.
     fn trigger_auto_setup(&mut self, ctx: &egui::Context) {
         if !self.guard_can_modify() || self.busy_label.is_some() {
             return;
@@ -1042,10 +1205,10 @@ impl OptimizerApp {
         self.auto_setup_warnings.clear();
         self.auto_setup_progress = Some((
             1,
-            5,
+            6,
             "Se pregătește punctul de restaurare Windows...".into(),
         ));
-        self.busy_label = Some("Pasul 1/5: Se pregătește punctul de restaurare Windows...".into());
+        self.busy_label = Some("Pasul 1/6: Se pregătește punctul de restaurare Windows...".into());
 
         let paths = self.paths.clone();
         let sys_info = self.sys_info.clone();
@@ -1055,6 +1218,7 @@ impl OptimizerApp {
         let any_launcher_detected = self.launchers.iter().any(|l| l.detected_on_disk);
         let mut installed_javaw = self.installed_javaw.clone();
         let mut java_release_label = self.java_release_label.clone();
+        let include_gpu_drivers = self.include_gpu_drivers_in_auto;
         let ram_mb = compute_recommended_ram_mb(sys_info.total_ram_mb);
         let gc_mode = recommended_gc_for_ram(sys_info.total_ram_mb);
         let preset_tier = recommended_preset_for_ram(sys_info.total_ram_mb);
@@ -1069,13 +1233,13 @@ impl OptimizerApp {
             let report_step = |step: u8, label: &str| {
                 let _ = tx.send(BgEvent::AutoSetupProgress {
                     step,
-                    total: 5,
+                    total: 6,
                     label: label.to_string(),
                 });
                 egui_ctx.request_repaint();
             };
 
-            // Step 1/5: Windows System Restore Point
+            // Step 1/6: Windows System Restore Point
             report_step(1, "Se creează Punctul de Restaurare Windows...");
             if backup_state.last_restore_point.is_some() {
                 summary.push(
@@ -1097,8 +1261,97 @@ impl OptimizerApp {
                 }
             }
 
-            // Step 2/5: Safe & Recommended Windows optimizations tailored to hardware
-            report_step(2, "Se aplică optimizările Windows recomandate...");
+            // Step 2/6: Official GPU driver check & automatic update
+            if include_gpu_drivers {
+                report_step(2, "Se verifică și actualizează driverele plăcii video (GPU)...");
+                let reports = check_all_gpu_drivers(&sys_info.gpus);
+                let _ = tx.send(BgEvent::DriversChecked(reports.clone()));
+                egui_ctx.request_repaint();
+
+                if reports.is_empty() {
+                    summary.push("Driver GPU: nu s-a detectat nicio placă video compatibilă.".into());
+                } else {
+                    for rep in reports {
+                        match rep.status {
+                            DriverCheckStatus::AlreadyUpToDate { latest_version, .. } => {
+                                summary.push(format!(
+                                    "Driver GPU ({}): deja la zi ({}).",
+                                    rep.adapter.name, latest_version
+                                ));
+                            }
+                            DriverCheckStatus::UpdateAvailable { package, .. } => {
+                                let adapter_label = rep.adapter.name.clone();
+                                let pkg_title = package.title.clone();
+                                let mut last_pct: i32 = -1;
+                                let dl_res = download_driver_package(&package, &paths, |done, total| {
+                                    let msg = match total {
+                                        Some(t) if t > 0 => {
+                                            let pct = ((done as f64 / t as f64) * 100.0) as i32;
+                                            if pct == last_pct {
+                                                return;
+                                            }
+                                            last_pct = pct;
+                                            format!(
+                                                "Se descarcă {} ({}% - {:.1}/{:.1} MB)...",
+                                                pkg_title,
+                                                pct,
+                                                done as f64 / (1024.0 * 1024.0),
+                                                t as f64 / (1024.0 * 1024.0)
+                                            )
+                                        }
+                                        _ => format!(
+                                            "Se descarcă {} ({:.1} MB)...",
+                                            pkg_title,
+                                            done as f64 / (1024.0 * 1024.0)
+                                        ),
+                                    };
+                                    report_step(2, &msg);
+                                });
+                                match dl_res {
+                                    Ok(exe_path) => {
+                                        report_step(
+                                            2,
+                                            &format!("Se instalează {} pentru {}...", package.title, adapter_label),
+                                        );
+                                        match run_driver_installer(&exe_path, &package) {
+                                            Ok(msg) => summary.push(format!(
+                                                "Driver GPU ({}): {}",
+                                                adapter_label, msg
+                                            )),
+                                            Err(e) => warnings.push(format!(
+                                                "Driver GPU ({}): {}",
+                                                adapter_label, e
+                                            )),
+                                        }
+                                    }
+                                    Err(e) => warnings.push(format!(
+                                        "Driver GPU ({}): descărcare eșuată ({}).",
+                                        adapter_label, e
+                                    )),
+                                }
+                            }
+                            DriverCheckStatus::ManualSearchRequired { reason, .. } => {
+                                warnings.push(format!(
+                                    "Driver GPU ({}): {} Caută manual dacă există o versiune mai nouă.",
+                                    rep.adapter.name, reason
+                                ));
+                            }
+                            DriverCheckStatus::CheckFailed { error, .. } => {
+                                warnings.push(format!(
+                                    "Driver GPU ({}): verificarea nu a reușit ({}).",
+                                    rep.adapter.name, error
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                report_step(2, "Verificare driver GPU sărită conform opțiunii...");
+                summary.push("Driver GPU: sărit (debifat de utilizator).".into());
+            }
+
+            // Step 3/6: Safe & Recommended Windows optimizations tailored to hardware
+            report_step(3, "Se aplică optimizările Windows recomandate...");
             let (applied, tweak_errs) = apply_all_recommended(&sys_info, &mut backup_state);
             let _ = backup_state.save(&paths.backup_state_file);
             summary.push(format!(
@@ -1110,9 +1363,9 @@ impl OptimizerApp {
                 warnings.push(format!("Optimizare Windows: {}", err));
             }
 
-            // Step 3/5: Java 25 + High-Performance GPU + Launcher profile
+            // Step 4/6: Java 25 + High-Performance GPU + Launcher profile
             report_step(
-                3,
+                4,
                 "Se instalează Adoptium Temurin Java 25 și accelerarea GPU...",
             );
             if installed_javaw.is_none() {
@@ -1165,9 +1418,9 @@ impl OptimizerApp {
                 let _ = backup_state.save(&paths.backup_state_file);
             }
 
-            // Step 4/5: Fabric 26.3 + Verified Performance Mods + Balanced Preset
+            // Step 5/6: Fabric 26.3 + Verified Performance Mods + Balanced Preset
             report_step(
-                4,
+                5,
                 "Se instalează Fabric 26.3, modurile de performanță și presetul grafic...",
             );
             if mc_available {
@@ -1201,8 +1454,8 @@ impl OptimizerApp {
                 );
             }
 
-            // Step 5/5: Safe Clean of stale logs, crash reports & caches
-            report_step(5, "Se curăță fișierele temporare vechi (Safe Clean)...");
+            // Step 6/6: Safe Clean of stale logs, crash reports & caches
+            report_step(6, "Se curăță fișierele temporare vechi (Safe Clean)...");
             if mc_available {
                 let preview = scan_cleanable(&mc_dir);
                 let res = execute_clean(
@@ -1453,12 +1706,21 @@ impl OptimizerApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Pregătește întregul PC și clientul Minecraft printr-un singur click: Punct de Restaurare Windows, optimizări Windows sigure, Adoptium Temurin Java 25 + GPU High-Performance, Fabric 26.3 + 20 de moduri de performanță (inclusiv crppackoptimizer 1.2.0), preset grafic echilibrat și curățare sigură.",
+                        "Pregătește întregul PC și clientul Minecraft printr-un singur click: Punct de Restaurare Windows, actualizare oficială driver GPU (NVIDIA / AMD / Intel), optimizări Windows sigure, Adoptium Temurin Java 25 + GPU High-Performance, Fabric 26.3 + 20 de moduri (inclusiv crppackoptimizer 1.2.0), preset grafic echilibrat și curățare sigură.",
                     )
                     .size(13.0)
                     .color(INK_2),
                 );
-                ui.add_space(10.0);
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.include_gpu_drivers_in_auto,
+                    RichText::new(
+                        "Include verificarea și actualizarea automată a driverelor plăcii video (NVIDIA / AMD / Intel)",
+                    )
+                    .size(12.5)
+                    .color(INK),
+                );
+                ui.add_space(8.0);
 
                 if let Some((step, total, label)) = self.auto_setup_progress.clone() {
                     let progress = (step as f32 / total as f32).clamp(0.05, 1.0);
@@ -1594,6 +1856,11 @@ impl OptimizerApp {
                     });
                 });
             });
+
+            ui.add_space(10.0);
+
+            // 2.5 Official GPU Driver Updater Card (NVIDIA / AMD / Intel)
+            self.render_gpu_drivers_card(ui);
 
             ui.add_space(10.0);
 
@@ -1778,6 +2045,19 @@ impl OptimizerApp {
                             ));
                             ui.end_row();
 
+                            for gpu in &self.sys_info.gpus {
+                                ui.label(RichText::new(format!("Driver {}:", gpu.vendor.label())).color(INK_3));
+                                let ver_text = if gpu.driver_version.is_empty() {
+                                    "necunoscut".into()
+                                } else if gpu.driver_date.is_empty() {
+                                    gpu.driver_version.clone()
+                                } else {
+                                    format!("{} ({})", gpu.driver_version, gpu.driver_date)
+                                };
+                                ui.label(format!("{} - {}", gpu.name, ver_text));
+                                ui.end_row();
+                            }
+
                             ui.label(RichText::new("Ecran tactil:").color(INK_3));
                             ui.label(if self.sys_info.has_touchscreen {
                                 "Da (optimizările touch sunt sărite automat)"
@@ -1807,6 +2087,214 @@ impl OptimizerApp {
                 );
             });
         });
+    }
+
+    fn render_gpu_drivers_card(&mut self, ui: &mut egui::Ui) {
+        let mut pending_install: Option<(String, DriverPackage)> = None;
+        let mut trigger_check = false;
+        let mut open_url: Option<String> = None;
+
+        let any_sodium_bad = self.gpu_driver_reports.iter().any(|r| r.sodium_incompatible)
+            || self.sys_info.gpus.iter().any(is_intel_sodium_incompatible);
+
+        tip_card(ui, false, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    display_text("Driver Placă Video (NVIDIA / AMD / Intel)", 16.5).color(INK),
+                );
+                if any_sodium_bad {
+                    badge_pill(ui, "INCOMPATIBIL SODIUM", BadgeTone::Danger);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let check_enabled = !self.drivers_checking && self.busy_label.is_none();
+                    if ui
+                        .add_enabled_ui(check_enabled, |ui| {
+                            pixel_button(ui, "Verifică drivere GPU", PixelBtnKind::Stone)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        trigger_check = true;
+                    }
+                    if self.drivers_checking {
+                        ui.spinner();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Descarcă și instalează automat ultimul driver oficial pentru placa ta video (integrată sau dedicată) exclusiv de pe serverele NVIDIA, AMD sau Intel.",
+                )
+                .size(12.5)
+                .color(INK_2),
+            );
+
+            if any_sodium_bad {
+                ui.add_space(6.0);
+                warning_tip_card(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Atenție: driverul Intel instalat (10.18.10.xxxx) este prea vechi pentru Sodium (necesar minim 10.18.10.5161). Actualizează-l mai jos pentru a evita blocarea Minecraft la pornire.",
+                        )
+                        .size(12.0)
+                        .color(WARNING),
+                    );
+                });
+            }
+
+            if let Some((ref adapter_name, ref msg, frac)) = self.driver_install_progress {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("{}: {}", adapter_name, msg))
+                            .strong()
+                            .color(CYAN),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::ProgressBar::new(frac.clamp(0.02, 1.0))
+                        .fill(VIOLET)
+                        .show_percentage(),
+                );
+            }
+
+            ui.add_space(8.0);
+
+            if self.sys_info.gpus.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "Nu a fost detectată nicio placă video fizică. Caută manual cel mai nou driver oficial de la producătorul sistemului.",
+                    )
+                    .size(12.0)
+                    .color(INK_3),
+                );
+            } else {
+                let busy = self.busy_label.is_some();
+                for gpu in &self.sys_info.gpus {
+                    let report = self
+                        .gpu_driver_reports
+                        .iter()
+                        .find(|r| r.adapter.name == gpu.name && r.adapter.pci_device_id == gpu.pci_device_id);
+                    let sodium_bad = report
+                        .map(|r| r.sodium_incompatible)
+                        .unwrap_or_else(|| is_intel_sodium_incompatible(gpu));
+
+                    egui::Frame::none()
+                        .fill(PANEL_2)
+                        .stroke(Stroke::new(1.0_f32, if sodium_bad { WARNING } else { LINE_STRONG }))
+                        .rounding(Rounding::ZERO)
+                        .inner_margin(Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&gpu.name).strong().color(INK));
+                                badge_pill(ui, gpu.vendor.label(), BadgeTone::Cyan);
+                                if gpu.is_integrated {
+                                    badge_pill(ui, "Integrată", BadgeTone::Muted);
+                                }
+                                let ver_label = if gpu.driver_version.is_empty() {
+                                    "Versiune necunoscută".into()
+                                } else {
+                                    format!("Instalat: {}", gpu.driver_version)
+                                };
+                                ui.label(RichText::new(ver_label).size(12.0).color(INK_2));
+                            });
+                            ui.add_space(4.0);
+
+                            match report.map(|r| &r.status) {
+                                None => {
+                                    if self.drivers_checking {
+                                        ui.label(
+                                            RichText::new("Se verifică ultima versiune oficială...")
+                                                .size(12.0)
+                                                .color(INK_3),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Apasă „Verifică drivere GPU” pentru a verifica disponibilitatea unui driver oficial mai nou.")
+                                                .size(12.0)
+                                                .color(INK_3),
+                                        );
+                                    }
+                                }
+                                Some(DriverCheckStatus::AlreadyUpToDate { latest_version, note }) => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        badge_pill(ui, &format!("La zi ({})", latest_version), BadgeTone::Success);
+                                        ui.label(RichText::new(note).size(12.0).color(SUCCESS));
+                                    });
+                                }
+                                Some(DriverCheckStatus::UpdateAvailable { package, reason }) => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        badge_pill(
+                                            ui,
+                                            if sodium_bad { "Actualizare critică" } else { "Actualizare disponibilă" },
+                                            if sodium_bad { BadgeTone::Danger } else { BadgeTone::Violet },
+                                        );
+                                        ui.label(RichText::new(reason).size(12.0).color(INK));
+                                    });
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(&package.notes)
+                                            .size(11.5)
+                                            .color(INK_3),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let resp = ui.add_enabled_ui(!busy, |ui| {
+                                            pixel_button_sized(
+                                                ui,
+                                                "Instalează / Actualizează driverul GPU",
+                                                PixelBtnKind::Primary,
+                                                Vec2::new(290.0, 36.0),
+                                                13.5,
+                                            )
+                                        });
+                                        if resp.inner.clicked() {
+                                            pending_install = Some((gpu.name.clone(), package.clone()));
+                                        }
+                                        if pixel_button(ui, "Pagina oficială", PixelBtnKind::Stone).clicked() {
+                                            open_url = Some(manual_portal_for_vendor(gpu.vendor).into());
+                                        }
+                                    });
+                                }
+                                Some(DriverCheckStatus::ManualSearchRequired { reason, manual_url }) => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        badge_pill(ui, "Căutare manuală necesară", BadgeTone::Warning);
+                                        ui.label(RichText::new(reason).size(12.0).color(WARNING));
+                                    });
+                                    ui.add_space(6.0);
+                                    if pixel_button(ui, "Deschide pagina oficială", PixelBtnKind::Stone).clicked() {
+                                        open_url = Some(manual_url.clone());
+                                    }
+                                }
+                                Some(DriverCheckStatus::CheckFailed { error, manual_url }) => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        badge_pill(ui, "Verificare eșuată", BadgeTone::Muted);
+                                        ui.label(RichText::new(error).size(12.0).color(INK_2));
+                                    });
+                                    ui.add_space(6.0);
+                                    if pixel_button(ui, "Deschide pagina oficială", PixelBtnKind::Stone).clicked() {
+                                        open_url = Some(manual_url.clone());
+                                    }
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+            }
+        });
+
+        if trigger_check {
+            self.trigger_driver_check(ui.ctx());
+        }
+        if let Some((adapter_name, pkg)) = pending_install {
+            self.trigger_driver_install(ui.ctx(), adapter_name, pkg);
+        }
+        if let Some(url) = open_url {
+            let _ = open::that(url);
+        }
     }
 
     fn render_tweaks_tab(&mut self, ui: &mut egui::Ui) {

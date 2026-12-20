@@ -9,6 +9,7 @@ pub struct AppPaths {
     pub backup_state_file: PathBuf,
     pub java_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub drivers_dir: PathBuf,
     pub session_file: PathBuf,
     pub settings_file: PathBuf,
     pub onboarding_file: PathBuf,
@@ -33,6 +34,7 @@ impl AppPaths {
         let backup_state_file = backups_dir.join("state.json");
         let java_dir = root.join("java");
         let cache_dir = root.join("cache");
+        let drivers_dir = cache_dir.join("drivers");
         let session_file = root.join("session.dat");
         let settings_file = root.join("settings.json");
         let onboarding_file = root.join("onboarding_v1.json");
@@ -44,6 +46,7 @@ impl AppPaths {
             backup_state_file,
             java_dir,
             cache_dir,
+            drivers_dir,
             session_file,
             settings_file,
             onboarding_file,
@@ -57,6 +60,7 @@ impl AppPaths {
             &self.backup_files_dir,
             &self.java_dir,
             &self.cache_dir,
+            &self.drivers_dir,
         ] {
             fs::create_dir_all(dir)?;
         }

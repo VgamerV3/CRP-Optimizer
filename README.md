@@ -38,13 +38,15 @@ CRP-Optimizer este oferit strict **"ca atare" (AS IS)**, fără garanții, pe pr
 ## Funcționalități principale
 
 ### 1. Configurare Automată Completă (1 Click) & Mod de Joc Rapid
-- Pe ecranul principal `1. Acasă & Pași`, butonul **"Configurează tot automat (Recomandat)"** rulează automat, în fundal, cu bară de progres în 5 pași:
+- Pe ecranul principal `1. Acasă & Pași`, butonul **"Configurează tot automat (Recomandat)"** rulează automat, în fundal, cu bară de progres în 6 pași:
   1. Creează Punct de Restaurare Windows (dacă nu există deja).
-  2. Aplică doar optimizările Windows sigure și recomandate pentru hardware-ul detectat.
-  3. Instalează **Adoptium Temurin Java 25** (verificat SHA-256), activează accelerarea GPU High-Performance și configurează profilul launcher-ului detectat.
-  4. Instalează **Fabric Loader 0.20.1 (MC 26.3)**, cele 20 de moduri de performanță verificate (inclusiv `crppackoptimizer 1.2.0`) și presetul grafic echilibrat (8-12 chunks).
-  5. Rulează **Curățarea Sigură** pentru jurnale vechi, rapoarte de crash și cache-uri temporare.
-- Direct sub el se află butonul rapid **"Activează Game Mode" / "Dezactivează Game Mode"** pentru utilizare zilnică dintr-un singur click.
+  2. Verifică și actualizează automat driverul oficial al plăcii video (**NVIDIA**, **AMD** sau **Intel**, integrată sau dedicată) exclusiv de pe serverele oficiale ale producătorilor (inclusiv rezolvarea erorii Sodium `10.18.10.4252 -> 10.18.10.5161` pentru Intel HD 4000/2500 și Bay Trail). Dacă nu există un driver oficial de gaming pentru o placă foarte veche, aplicația anunță clar utilizatorul să caute manual o versiune mai nouă.
+  3. Aplică doar optimizările Windows sigure și recomandate pentru hardware-ul detectat.
+  4. Instalează **Adoptium Temurin Java 25** (verificat SHA-256), activează accelerarea GPU High-Performance și configurează profilul launcher-ului detectat.
+  5. Instalează **Fabric Loader 0.20.1 (MC 26.3)**, cele 20 de moduri de performanță verificate (inclusiv `crppackoptimizer 1.2.0`) și presetul grafic echilibrat (8-12 chunks).
+  6. Rulează **Curățarea Sigură** pentru jurnale vechi, rapoarte de crash și cache-uri temporare.
+- Cardul dedicat **Driver Placă Video (NVIDIA / AMD / Intel)** de pe `1. Acasă & Pași` permite verificarea și instalarea driverului oficial și separat, cu avertizare clară pentru versiunile Intel incompatibile cu Sodium.
+- Direct sub hero se află butonul rapid **"Activează Game Mode" / "Dezactivează Game Mode"** pentru utilizare zilnică dintr-un singur click.
 
 ### 2. Peste 35 de optimizări Windows 10/11 reversibile (`2. Optimizări Windows`)
 - **Memorie și Stocare:** paginare RAM adaptată sistemului (nu dezactivează niciodată pagefile-ul), SysMain, NTFS `disablelastaccess`.
@@ -71,6 +73,7 @@ CRP-Optimizer este oferit strict **"ca atare" (AS IS)**, fără garanții, pe pr
 
 - `src/auth.rs`: conectare browser prin loopback `127.0.0.1` + stocare token cu Windows DPAPI.
 - `src/backup.rs`: salvarea automată a valorilor originale și crearea Punctelor de Restaurare Windows.
+- `src/system/drivers.rs`: detectarea plăcilor video (NVIDIA, AMD, Intel) și descărcarea/instalarea oficială HTTPS a driverelor.
 - `src/tweaks/`: lista completă și exactă a celor 35+ optimizări reversibile.
 - `src/minecraft/`: descărcare verificată Java 25, Fabric 26.3, 20 de moduri, preseturi echilibrate și curățare sigură.
 - `src/updater.rs`: descărcare HTTPS + verificare strictă SHA-256 a installer-ului de actualizare.

@@ -1,3 +1,5 @@
+pub mod drivers;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sysinfo::System;
@@ -24,6 +26,15 @@ impl GpuVendor {
         }
     }
 
+    pub fn from_pci_vendor_id(ven_id: &str) -> Self {
+        match ven_id.trim().to_ascii_uppercase().as_str() {
+            "10DE" => GpuVendor::Nvidia,
+            "1002" | "1022" => GpuVendor::Amd,
+            "8086" => GpuVendor::Intel,
+            _ => GpuVendor::Unknown,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             GpuVendor::Nvidia => "NVIDIA",
@@ -31,6 +42,88 @@ impl GpuVendor {
             GpuVendor::Intel => "Intel",
             GpuVendor::Unknown => "Unknown",
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuAdapter {
+    pub name: String,
+    pub vendor: GpuVendor,
+    pub vram_mb: u64,
+    #[serde(default)]
+    pub driver_version: String,
+    #[serde(default)]
+    pub driver_date: String,
+    #[serde(default)]
+    pub pci_vendor_id: Option<String>,
+    #[serde(default)]
+    pub pci_device_id: Option<String>,
+    #[serde(default)]
+    pub is_integrated: bool,
+}
+
+/// Extracts uppercase 4-hex PCI vendor and device IDs from a Windows `MatchingDeviceId`
+/// string such as `pci\ven_8086&dev_0166&subsys_...`.
+pub fn parse_pci_ids(matching_device_id: &str) -> (Option<String>, Option<String>) {
+    let upper = matching_device_id.to_ascii_uppercase();
+    let extract = |prefix: &str| -> Option<String> {
+        let pos = upper.find(prefix)?;
+        let rest = &upper[pos + prefix.len()..];
+        if rest.len() < 4 {
+            return None;
+        }
+        let code = &rest[..4];
+        if code.chars().all(|c| c.is_ascii_hexdigit()) {
+            Some(code.to_string())
+        } else {
+            None
+        }
+    };
+    (extract("VEN_"), extract("DEV_"))
+}
+
+pub fn is_virtual_display_adapter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const VIRTUAL_MARKERS: &[&str] = &[
+        "microsoft basic display",
+        "microsoft remote display",
+        "parsec virtual",
+        "virtualbox",
+        "vmware",
+        "citrix",
+        "meta virtual",
+        "luminoncore",
+        "indirect display",
+        "iddsampledriver",
+    ];
+    VIRTUAL_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+pub fn is_likely_integrated_gpu(vendor: GpuVendor, name: &str, vram_mb: u64) -> bool {
+    let lower = name.to_ascii_lowercase();
+    match vendor {
+        GpuVendor::Nvidia => false,
+        GpuVendor::Intel => !lower.contains("arc ") && !lower.contains("arc("),
+        GpuVendor::Amd => {
+            lower.contains("vega 3")
+                || lower.contains("vega 6")
+                || lower.contains("vega 7")
+                || lower.contains("vega 8")
+                || lower.contains("vega 10")
+                || lower.contains("vega 11")
+                || lower.contains("610m")
+                || lower.contains("660m")
+                || lower.contains("680m")
+                || lower.contains("740m")
+                || lower.contains("760m")
+                || lower.contains("780m")
+                || lower.contains("880m")
+                || lower.contains("890m")
+                || lower == "amd radeon(tm) graphics"
+                || lower == "amd radeon graphics"
+                || (lower.contains("radeon(tm) r") && vram_mb <= 1024)
+        }
+        GpuVendor::Unknown => false,
     }
 }
 
@@ -110,6 +203,10 @@ pub struct SystemInfo {
     pub gpu_model: String,
     pub gpu_vendor: GpuVendor,
     pub gpu_vram_mb: u64,
+    #[serde(default)]
+    pub gpu_driver_version: String,
+    #[serde(default)]
+    pub gpus: Vec<GpuAdapter>,
     pub has_touchscreen: bool,
     pub is_admin: bool,
     pub hwid: String,
@@ -142,8 +239,18 @@ impl SystemInfo {
         let total_ram_mb = sys.total_memory() / (1024 * 1024);
         let available_ram_mb = sys.available_memory() / (1024 * 1024);
 
-        let (gpu_model, gpu_vram_mb) = detect_primary_gpu();
-        let gpu_vendor = GpuVendor::from_model_name(&gpu_model);
+        let gpus = detect_gpu_adapters();
+        let primary_gpu = gpus.first();
+        let gpu_model = primary_gpu
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "Unknown GPU".into());
+        let gpu_vendor = primary_gpu
+            .map(|g| g.vendor)
+            .unwrap_or_else(|| GpuVendor::from_model_name(&gpu_model));
+        let gpu_vram_mb = primary_gpu.map(|g| g.vram_mb).unwrap_or(0);
+        let gpu_driver_version = primary_gpu
+            .map(|g| g.driver_version.clone())
+            .unwrap_or_default();
 
         let has_touchscreen = detect_touchscreen();
         let is_admin = detect_is_admin();
@@ -161,6 +268,8 @@ impl SystemInfo {
             gpu_model,
             gpu_vendor,
             gpu_vram_mb,
+            gpu_driver_version,
+            gpus,
             has_touchscreen,
             is_admin,
             hwid,
@@ -334,7 +443,7 @@ fn detect_hybrid_cpu_layout(logical_cores: usize) -> HybridCpuLayout {
 }
 
 #[cfg(windows)]
-fn detect_primary_gpu() -> (String, u64) {
+fn detect_gpu_adapters() -> Vec<GpuAdapter> {
     use winreg::enums::*;
     use winreg::RegKey;
 
@@ -342,20 +451,37 @@ fn detect_primary_gpu() -> (String, u64) {
     let class_path =
         "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
-    let mut candidates: Vec<(String, u64, u8)> = Vec::new();
+    let mut adapters: Vec<GpuAdapter> = Vec::new();
+    let mut seen: Vec<(String, Option<String>)> = Vec::new();
+
     if let Ok(class_key) = hklm.open_subkey(class_path) {
         for sub_name in class_key.enum_keys().flatten() {
             if !sub_name.chars().all(|c| c.is_ascii_digit()) {
                 continue;
             }
             if let Ok(sub) = class_key.open_subkey(&sub_name) {
-                let name: String = sub
+                let raw_name: String = sub
                     .get_value("DriverDesc")
                     .or_else(|_| sub.get_value("HardwareInformation.AdapterString"))
                     .unwrap_or_default();
-                if name.trim().is_empty() {
+                let name = raw_name.trim().to_string();
+                if name.is_empty() || is_virtual_display_adapter(&name) {
                     continue;
                 }
+
+                let driver_version: String = sub
+                    .get_value("DriverVersion")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let driver_date: String = sub
+                    .get_value("DriverDate")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let matching_id: String = sub.get_value("MatchingDeviceId").unwrap_or_default();
+                let (pci_vendor_id, pci_device_id) = parse_pci_ids(&matching_id);
+
                 let vram_bytes: u64 = sub
                     .get_value::<u64, _>("HardwareInformation.qwMemorySize")
                     .or_else(|_| {
@@ -364,30 +490,63 @@ fn detect_primary_gpu() -> (String, u64) {
                     })
                     .unwrap_or(0);
                 let vram_mb = vram_bytes / (1024 * 1024);
-                let vendor = GpuVendor::from_model_name(&name);
-                // Prefer discrete NVIDIA/AMD GPUs over integrated graphics when both exist
-                let priority = match vendor {
-                    GpuVendor::Nvidia => 3,
-                    GpuVendor::Amd => 2,
-                    GpuVendor::Intel => 1,
-                    GpuVendor::Unknown => 0,
-                };
-                candidates.push((name.trim().to_string(), vram_mb, priority));
+
+                let vendor = pci_vendor_id
+                    .as_deref()
+                    .map(GpuVendor::from_pci_vendor_id)
+                    .filter(|v| *v != GpuVendor::Unknown)
+                    .unwrap_or_else(|| GpuVendor::from_model_name(&name));
+
+                let dedup_key = (name.to_ascii_lowercase(), pci_device_id.clone());
+                if seen.contains(&dedup_key) {
+                    continue;
+                }
+                seen.push(dedup_key);
+
+                let is_integrated = is_likely_integrated_gpu(vendor, &name, vram_mb);
+                adapters.push(GpuAdapter {
+                    name,
+                    vendor,
+                    vram_mb,
+                    driver_version,
+                    driver_date,
+                    pci_vendor_id,
+                    pci_device_id,
+                    is_integrated,
+                });
             }
         }
     }
 
-    candidates.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
-    candidates
-        .into_iter()
-        .next()
-        .map(|(name, vram, _)| (name, vram))
-        .unwrap_or_else(|| ("Unknown GPU".into(), 0))
+    // Order discrete GPUs first (NVIDIA, AMD discrete, Intel Arc, AMD/Intel integrated), then by VRAM desc.
+    adapters.sort_by(|a, b| {
+        let rank = |g: &GpuAdapter| -> u8 {
+            match (g.vendor, g.is_integrated) {
+                (GpuVendor::Nvidia, _) => 4,
+                (GpuVendor::Amd, false) => 3,
+                (GpuVendor::Intel, false) => 2,
+                (GpuVendor::Amd, true) | (GpuVendor::Intel, true) => 1,
+                (GpuVendor::Unknown, _) => 0,
+            }
+        };
+        rank(b).cmp(&rank(a)).then(b.vram_mb.cmp(&a.vram_mb))
+    });
+
+    adapters
 }
 
 #[cfg(not(windows))]
-fn detect_primary_gpu() -> (String, u64) {
-    ("Generic Display Adapter".into(), 0)
+fn detect_gpu_adapters() -> Vec<GpuAdapter> {
+    vec![GpuAdapter {
+        name: "Generic Display Adapter".into(),
+        vendor: GpuVendor::Unknown,
+        vram_mb: 0,
+        driver_version: String::new(),
+        driver_date: String::new(),
+        pci_vendor_id: None,
+        pci_device_id: None,
+        is_integrated: false,
+    }]
 }
 
 #[cfg(windows)]
@@ -480,5 +639,26 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn parses_pci_vendor_and_device_ids() {
+        let (ven, dev) = parse_pci_ids("pci\\ven_8086&dev_0166&subsys_21f317aa");
+        assert_eq!(ven.as_deref(), Some("8086"));
+        assert_eq!(dev.as_deref(), Some("0166"));
+
+        let (ven2, dev2) = parse_pci_ids("PCI\\VEN_10DE&DEV_28A0&REV_A1");
+        assert_eq!(ven2.as_deref(), Some("10DE"));
+        assert_eq!(dev2.as_deref(), Some("28A0"));
+
+        assert_eq!(parse_pci_ids("ROOT\\DISPLAY"), (None, None));
+    }
+
+    #[test]
+    fn filters_virtual_display_adapters() {
+        assert!(is_virtual_display_adapter("Microsoft Basic Display Adapter"));
+        assert!(is_virtual_display_adapter("Parsec Virtual Display Adapter"));
+        assert!(!is_virtual_display_adapter("Intel(R) HD Graphics 4000"));
+        assert!(!is_virtual_display_adapter("NVIDIA GeForce RTX 4060 Laptop GPU"));
     }
 }

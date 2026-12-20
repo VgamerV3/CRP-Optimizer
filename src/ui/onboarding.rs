@@ -583,7 +583,7 @@ fn render_step_1_welcome(
 
     ui.label(
         RichText::new(
-            "CRP-Optimizer optimizează Windows 10/11 și configurează automat Minecraft (Java 25, Fabric 26.3 și moduri verificate) pentru a reduce lag-ul și blocajele pe Cartier RP.",
+            "CRP-Optimizer actualizează oficial driverele GPU (NVIDIA, AMD, Intel), optimizează Windows 10/11 și configurează automat Minecraft (Java 25, Fabric 26.3 și moduri verificate) pentru a reduce lag-ul și blocajele pe Cartier RP.",
         )
         .size(13.5)
         .color(INK_2),
@@ -891,7 +891,7 @@ fn render_step_6_summary(ui: &mut Ui) {
 
     ui.label(
         RichText::new(
-            "Nu trebuie să cunoști setări tehnice. Pe ecranul principal 1. Acasă & Pași vei găsi butonul „Configurează tot automat (Recomandat)” care face totul singur în 5 pași siguri:",
+            "Nu trebuie să cunoști setări tehnice. Pe ecranul principal 1. Acasă & Pași vei găsi butonul „Configurează tot automat (Recomandat)” care face totul singur în 6 pași siguri:",
         )
         .size(13.0)
         .color(INK_2),
@@ -907,8 +907,8 @@ fn render_step_6_summary(ui: &mut Ui) {
         );
         slot_tile(
             &mut cols[1],
-            "2. WINDOWS + BACKUP",
-            "Restore Point + tweak-uri sigure",
+            "2. DRIVERE GPU + BACKUP",
+            "Restore Point + NVIDIA / AMD / Intel",
             SUCCESS,
         );
     });

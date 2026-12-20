@@ -743,6 +743,8 @@ mod tests {
             },
             gpu_vendor: gpu,
             gpu_vram_mb: 4096,
+            gpu_driver_version: String::new(),
+            gpus: Vec::new(),
             has_touchscreen: touch,
             is_admin: true,
             hwid: "a".repeat(64),
