@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::paths::AppPaths;
@@ -41,13 +42,13 @@ const NVIDIA_DRIVER_LOOKUP_BASE: &str =
 const MIN_DRIVER_BYTES: u64 = 1024 * 1024;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriverInstallKind {
     StandaloneExe,
     VendorAutoUpdater,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverPackage {
     pub title: String,
     pub version: String,
@@ -58,6 +59,50 @@ pub struct DriverPackage {
     pub install_kind: DriverInstallKind,
     pub silent_args: Vec<String>,
     pub notes: String,
+}
+
+pub const DRIVER_HELPER_FLAG: &str = "--apply-drivers";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriverInstallTask {
+    pub adapter_name: String,
+    pub exe_path: PathBuf,
+    pub package: DriverPackage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriverBatchJob {
+    pub parent_pid: u32,
+    pub relaunch_exe: PathBuf,
+    pub result_path: PathBuf,
+    pub from_auto_setup: bool,
+    pub auto_setup_summary: Vec<String>,
+    pub auto_setup_warnings: Vec<String>,
+    pub tasks: Vec<DriverInstallTask>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriverBatchOutcome {
+    pub adapter_name: String,
+    pub title: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriverBatchResult {
+    pub from_auto_setup: bool,
+    pub auto_setup_summary: Vec<String>,
+    pub auto_setup_warnings: Vec<String>,
+    pub outcomes: Vec<DriverBatchOutcome>,
+}
+
+pub fn driver_job_file(paths: &AppPaths) -> PathBuf {
+    paths.drivers_dir.join("pending_driver_job.json")
+}
+
+pub fn driver_result_file(paths: &AppPaths) -> PathBuf {
+    paths.drivers_dir.join("last_driver_result.json")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1034,6 +1079,139 @@ pub fn run_driver_installer(_exe_path: &Path, pkg: &DriverPackage) -> Result<Str
     ))
 }
 
+#[cfg(windows)]
+pub fn spawn_detached_driver_job(paths: &AppPaths, job: &DriverBatchJob) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fs::create_dir_all(&paths.drivers_dir)
+        .map_err(|e| format!("Nu s-a putut crea folderul pentru drivere: {}", e))?;
+    let job_path = driver_job_file(paths);
+    let json = serde_json::to_string_pretty(job)
+        .map_err(|e| format!("Nu s-a putut serializa sarcina driverului: {}", e))?;
+    fs::write(&job_path, json)
+        .map_err(|e| format!("Nu s-a putut salva sarcina driverului: {}", e))?;
+
+    Command::new(&job.relaunch_exe)
+        .arg(DRIVER_HELPER_FLAG)
+        .arg(&job_path)
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Nu s-a putut porni procesul de instalare a driverului: {}", e))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn spawn_detached_driver_job(_paths: &AppPaths, _job: &DriverBatchJob) -> Result<(), String> {
+    Err("Instalarea automată a driverelor este disponibilă doar pe Windows 10/11.".into())
+}
+
+#[cfg(windows)]
+fn wait_for_parent_exit(parent_pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
+        if !handle.is_null() {
+            WaitForSingleObject(handle, 15_000);
+            CloseHandle(handle);
+        }
+    }
+    // Let Windows finish unloading OpenGL ICD DLLs before the display driver swaps.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+}
+
+#[cfg(not(windows))]
+fn wait_for_parent_exit(_parent_pid: u32) {}
+
+/// Runs queued GPU driver installers in a clean process with no OpenGL context,
+/// writes the results for the next GUI launch, and relaunches the main app.
+pub fn run_detached_driver_job(job_path: &Path) {
+    let raw = match fs::read_to_string(job_path) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = fs::remove_file(job_path);
+            return;
+        }
+    };
+    let job: DriverBatchJob = match serde_json::from_str(&raw) {
+        Ok(j) => j,
+        Err(_) => {
+            let _ = fs::remove_file(job_path);
+            return;
+        }
+    };
+
+    wait_for_parent_exit(job.parent_pid);
+
+    let mut summary = job.auto_setup_summary;
+    let mut warnings = job.auto_setup_warnings;
+    let mut outcomes = Vec::new();
+
+    for task in &job.tasks {
+        match run_driver_installer(&task.exe_path, &task.package) {
+            Ok(msg) => {
+                if job.from_auto_setup {
+                    summary.push(format!("Driver GPU ({}): {}", task.adapter_name, msg));
+                }
+                outcomes.push(DriverBatchOutcome {
+                    adapter_name: task.adapter_name.clone(),
+                    title: task.package.title.clone(),
+                    ok: true,
+                    message: msg,
+                });
+            }
+            Err(err) => {
+                if job.from_auto_setup {
+                    warnings.push(format!("Driver GPU ({}): {}", task.adapter_name, err));
+                }
+                outcomes.push(DriverBatchOutcome {
+                    adapter_name: task.adapter_name.clone(),
+                    title: task.package.title.clone(),
+                    ok: false,
+                    message: err,
+                });
+            }
+        }
+    }
+
+    let result = DriverBatchResult {
+        from_auto_setup: job.from_auto_setup,
+        auto_setup_summary: summary,
+        auto_setup_warnings: warnings,
+        outcomes,
+    };
+
+    if let Some(parent) = job.result_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&result) {
+        let tmp = job.result_path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &job.result_path);
+        }
+    }
+    let _ = fs::remove_file(job_path);
+
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new(&job.relaunch_exe).spawn();
+    }
+}
+
+pub fn consume_driver_batch_result(paths: &AppPaths) -> Option<DriverBatchResult> {
+    let path = driver_result_file(paths);
+    let raw = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    serde_json::from_str(&raw).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1192,5 +1370,64 @@ mod tests {
                 url
             );
         }
+    }
+
+    #[test]
+    fn driver_batch_job_and_result_roundtrip_and_consume() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().to_path_buf());
+        fs::create_dir_all(&paths.drivers_dir).unwrap();
+
+        let job = DriverBatchJob {
+            parent_pid: 4242,
+            relaunch_exe: dir.path().join("crp-optimizer.exe"),
+            result_path: driver_result_file(&paths),
+            from_auto_setup: true,
+            auto_setup_summary: vec!["Step 1 ok".into()],
+            auto_setup_warnings: vec![],
+            tasks: vec![DriverInstallTask {
+                adapter_name: "Intel(R) HD Graphics 4000".into(),
+                exe_path: dir.path().join("win64_15.33.53.5161.exe"),
+                package: DriverPackage {
+                    title: "Intel Graphics Driver 15.33.53.5161".into(),
+                    version: INTEL_GEN7_DRIVER_VERSION.into(),
+                    release_date: "11/2020".into(),
+                    download_url: INTEL_GEN7_DOWNLOAD_URL.into(),
+                    referer: None,
+                    filename: "win64_15.33.53.5161.exe".into(),
+                    install_kind: DriverInstallKind::StandaloneExe,
+                    silent_args: vec!["-s".into(), "-overwrite".into()],
+                    notes: "test".into(),
+                },
+            }],
+        };
+
+        let job_json = serde_json::to_string(&job).unwrap();
+        let parsed_job: DriverBatchJob = serde_json::from_str(&job_json).unwrap();
+        assert_eq!(parsed_job.parent_pid, 4242);
+        assert!(parsed_job.from_auto_setup);
+        assert_eq!(parsed_job.tasks.len(), 1);
+        assert_eq!(parsed_job.tasks[0].package.version, INTEL_GEN7_DRIVER_VERSION);
+
+        let res = DriverBatchResult {
+            from_auto_setup: true,
+            auto_setup_summary: vec!["Step 1 ok".into(), "Driver ok".into()],
+            auto_setup_warnings: vec!["Notice".into()],
+            outcomes: vec![DriverBatchOutcome {
+                adapter_name: "Intel(R) HD Graphics 4000".into(),
+                title: "Intel Graphics Driver 15.33.53.5161".into(),
+                ok: true,
+                message: "Instalat cu succes.".into(),
+            }],
+        };
+        let res_path = driver_result_file(&paths);
+        fs::write(&res_path, serde_json::to_string(&res).unwrap()).unwrap();
+
+        let consumed = consume_driver_batch_result(&paths).expect("must consume result");
+        assert!(consumed.from_auto_setup);
+        assert_eq!(consumed.outcomes.len(), 1);
+        assert!(consumed.outcomes[0].ok);
+        assert!(!res_path.exists(), "result file must be deleted after reading");
+        assert!(consume_driver_batch_result(&paths).is_none());
     }
 }

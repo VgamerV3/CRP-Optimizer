@@ -4,6 +4,12 @@ use crp_optimizer::ui::app::OptimizerApp;
 use crp_optimizer::ui::theme::load_brand_viewport_icon;
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == crp_optimizer::system::drivers::DRIVER_HELPER_FLAG {
+        crp_optimizer::system::drivers::run_detached_driver_job(std::path::Path::new(&args[2]));
+        return Ok(());
+    }
+
     env_logger::init();
     acquire_single_instance_mutex();
 
