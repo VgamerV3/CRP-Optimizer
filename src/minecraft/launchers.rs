@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub const CRP_INSTANCE_NAME: &str = "crpoptimizer";
+pub const CRP_VERSION_ID: &str = "crpoptimizer";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LauncherKind {
     Official,
@@ -57,7 +60,15 @@ impl LauncherKind {
     pub fn supports_auto_profile_config(&self) -> bool {
         matches!(
             self,
-            LauncherKind::Official | LauncherKind::TLauncher | LauncherKind::SKLauncher
+            LauncherKind::Official
+                | LauncherKind::TLauncher
+                | LauncherKind::SKLauncher
+                | LauncherKind::ModrinthApp
+                | LauncherKind::PrismLauncher
+                | LauncherKind::MultiMc
+                | LauncherKind::ATLauncher
+                | LauncherKind::CurseForge
+                | LauncherKind::MohistOrCustom
         )
     }
 
@@ -119,7 +130,7 @@ pub fn detect_launchers(roots: &EnvRoots) -> Vec<DetectedLauncher> {
         kind: LauncherKind::Official,
         game_dir: dot_mc.clone(),
         detected_on_disk: official_detected,
-        note_ro: "Suporta configurare automata Java 25, RAM, Fabric 26.3 si moduri.".into(),
+        note_ro: "Creează automat versiunea și profilul 'crpoptimizer' (Fabric 26.3 + Java 25 + moduri).".into(),
     });
 
     // 2. TLauncher
@@ -129,7 +140,7 @@ pub fn detect_launchers(roots: &EnvRoots) -> Vec<DetectedLauncher> {
         kind: LauncherKind::TLauncher,
         game_dir: dot_mc.clone(),
         detected_on_disk: tlauncher_detected,
-        note_ro: "Foloseste folderul .minecraft; suporta Fabric 26.3, moduri si Java 25.".into(),
+        note_ro: "Creează automat versiunea 'crpoptimizer' în .minecraft/versions (Fabric 26.3, moduri și Java 25).".into(),
     });
 
     // 3. SKLauncher
@@ -139,7 +150,7 @@ pub fn detect_launchers(roots: &EnvRoots) -> Vec<DetectedLauncher> {
         kind: LauncherKind::SKLauncher,
         game_dir: dot_mc.clone(),
         detected_on_disk: sk_detected,
-        note_ro: "Suporta profil Fabric 26.3, argumente Java 25 si instalare moduri.".into(),
+        note_ro: "Creează automat versiunea și profilul 'crpoptimizer' (Fabric 26.3, Java 25 și moduri).".into(),
     });
 
     // 4. Lunar Client
@@ -191,52 +202,61 @@ pub fn detect_launchers(roots: &EnvRoots) -> Vec<DetectedLauncher> {
     });
 
     // 8. Prism Launcher
-    let prism_dir = roots.appdata.join("PrismLauncher").join("instances");
+    let prism_root = roots.appdata.join("PrismLauncher");
+    let prism_instances = prism_root.join("instances");
+    let prism_crp = prism_instances.join(CRP_INSTANCE_NAME).join(".minecraft");
     results.push(DetectedLauncher {
         kind: LauncherKind::PrismLauncher,
-        game_dir: find_first_instance_mc_dir(&prism_dir).unwrap_or(prism_dir.clone()),
-        detected_on_disk: prism_dir.exists(),
-        note_ro: "Selecteaza folderul .minecraft al instantei dorite pentru moduri si preseturi.".into(),
+        game_dir: prism_crp,
+        detected_on_disk: prism_instances.exists() || prism_root.exists(),
+        note_ro: "Creează și înregistrează automat instanța 'crpoptimizer' (Fabric 26.3 + Java 25 + moduri) în Prism Launcher.".into(),
     });
 
     // 9. MultiMC
-    let multimc_dir = roots.appdata.join("MultiMC").join("instances");
+    let multimc_root = roots.appdata.join("MultiMC");
+    let multimc_instances = multimc_root.join("instances");
+    let multimc_crp = multimc_instances.join(CRP_INSTANCE_NAME).join(".minecraft");
     results.push(DetectedLauncher {
         kind: LauncherKind::MultiMc,
-        game_dir: find_first_instance_mc_dir(&multimc_dir).unwrap_or(multimc_dir.clone()),
-        detected_on_disk: multimc_dir.exists(),
-        note_ro: "Selecteaza instanta MultiMC pentru instalarea modurilor si preseturilor.".into(),
+        game_dir: multimc_crp,
+        detected_on_disk: multimc_instances.exists() || multimc_root.exists(),
+        note_ro: "Creează și înregistrează automat instanța 'crpoptimizer' (Fabric 26.3 + Java 25 + moduri) în MultiMC.".into(),
     });
 
     // 10. Modrinth App
-    let modrinth_dir = roots.appdata.join("ModrinthApp").join("profiles");
+    let modrinth_root = roots.appdata.join("ModrinthApp");
+    let modrinth_profiles = modrinth_root.join("profiles");
+    let modrinth_crp = modrinth_profiles.join(CRP_INSTANCE_NAME);
     results.push(DetectedLauncher {
         kind: LauncherKind::ModrinthApp,
-        game_dir: find_first_subdir(&modrinth_dir).unwrap_or(modrinth_dir.clone()),
-        detected_on_disk: modrinth_dir.exists(),
-        note_ro: "Selecteaza profilul Modrinth (ex. Cartier RP) pentru moduri, Java 25 si preseturi.".into(),
+        game_dir: modrinth_crp,
+        detected_on_disk: modrinth_root.join("app.db").exists() || modrinth_profiles.exists(),
+        note_ro: "Creează și înregistrează automat instanța 'crpoptimizer' (Fabric 26.3 + Java 25 + moduri) direct în Modrinth App.".into(),
     });
 
     // 11. ATLauncher
-    let at_dir = roots.appdata.join("ATLauncher").join("instances");
+    let at_root = roots.appdata.join("ATLauncher");
+    let at_instances = at_root.join("instances");
+    let at_crp = at_instances.join(CRP_INSTANCE_NAME);
     results.push(DetectedLauncher {
         kind: LauncherKind::ATLauncher,
-        game_dir: find_first_subdir(&at_dir).unwrap_or(at_dir.clone()),
-        detected_on_disk: at_dir.exists(),
-        note_ro: "Selecteaza folderul instantei ATLauncher pentru optimizare.".into(),
+        game_dir: at_crp,
+        detected_on_disk: at_instances.exists() || at_root.exists(),
+        note_ro: "Creează și înregistrează automat instanța 'crpoptimizer' (Fabric 26.3 + Java 25 + moduri) în ATLauncher.".into(),
     });
 
     // 12. CurseForge
-    let cf_dir = roots
+    let cf_instances = roots
         .userprofile
         .join("curseforge")
         .join("minecraft")
         .join("Instances");
+    let cf_crp = cf_instances.join(CRP_INSTANCE_NAME);
     results.push(DetectedLauncher {
         kind: LauncherKind::CurseForge,
-        game_dir: find_first_subdir(&cf_dir).unwrap_or(cf_dir.clone()),
-        detected_on_disk: cf_dir.exists(),
-        note_ro: "Selecteaza folderul instantei CurseForge dorite.".into(),
+        game_dir: cf_crp,
+        detected_on_disk: cf_instances.exists(),
+        note_ro: "Creează și înregistrează automat instanța 'crpoptimizer' (Fabric 26.3 + Java 25 + moduri) în CurseForge.".into(),
     });
 
     // 13. Mohist Launcher / Custom folder
@@ -249,12 +269,13 @@ pub fn detect_launchers(roots: &EnvRoots) -> Vec<DetectedLauncher> {
             dot_mc
         },
         detected_on_disk: mohist_dir.exists(),
-        note_ro: "Alege manual orice folder Minecraft sau instanta personalizata.".into(),
+        note_ro: "Creează versiunea 'crpoptimizer' în orice folder Minecraft sau instanță personalizată.".into(),
     });
 
     results
 }
 
+#[allow(dead_code)]
 fn find_first_instance_mc_dir(instances_root: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(instances_root).ok()?;
     for entry in entries.flatten() {
@@ -273,6 +294,7 @@ fn find_first_instance_mc_dir(instances_root: &Path) -> Option<PathBuf> {
     None
 }
 
+#[allow(dead_code)]
 fn find_first_subdir(root: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
@@ -322,7 +344,16 @@ mod tests {
             .find(|l| l.kind == LauncherKind::PrismLauncher)
             .unwrap();
         assert!(prism.detected_on_disk);
-        assert!(prism.game_dir.ends_with(".minecraft"));
+        assert!(prism.game_dir.ends_with("instances/crpoptimizer/.minecraft"));
+        assert!(prism.kind.supports_auto_profile_config());
+
+        let modrinth = detected
+            .iter()
+            .find(|l| l.kind == LauncherKind::ModrinthApp)
+            .unwrap();
+        assert!(modrinth.detected_on_disk);
+        assert!(modrinth.game_dir.ends_with("profiles/crpoptimizer"));
+        assert!(modrinth.kind.supports_auto_profile_config());
 
         let lunar = detected
             .iter()
@@ -330,5 +361,6 @@ mod tests {
             .unwrap();
         assert!(lunar.detected_on_disk);
         assert!(lunar.kind.is_locked_client());
+        assert!(!lunar.kind.supports_auto_profile_config());
     }
 }

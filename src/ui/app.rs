@@ -20,15 +20,15 @@ use crate::gamemode::{CloseCandidate, GameModeController, GameModeReport};
 use crate::minecraft::cleaner::{
     execute_clean, format_bytes_human, scan_cleanable, CleanCategory, CleanPreview,
 };
+use crate::minecraft::instances::register_crpoptimizer_instance;
 use crate::minecraft::java::{
-    build_jvm_args_for_system, compute_recommended_ram_mb, configure_launcher_java_profile,
-    download_and_install_temurin_25, enable_high_perf_gpu_for_java, find_installed_temurin_25,
-    GcMode,
+    build_jvm_args_for_system, compute_recommended_ram_mb, download_and_install_temurin_25,
+    enable_high_perf_gpu_for_java, find_installed_temurin_25, GcMode,
 };
-use crate::minecraft::launchers::{detect_launchers, DetectedLauncher, EnvRoots};
+use crate::minecraft::launchers::{detect_launchers, DetectedLauncher, EnvRoots, CRP_INSTANCE_NAME};
 use crate::minecraft::mods::{
-    curated_mods_for_ultra_low, install_curated_mods, install_fabric_loader_profile, CuratedMod,
-    TARGET_FABRIC_LOADER, TARGET_MC_VERSION,
+    curated_mods_for_ultra_low, fetch_fabric_loader_profile_json, install_curated_mods,
+    CuratedMod, TARGET_FABRIC_LOADER, TARGET_MC_VERSION,
 };
 use crate::minecraft::presets::{
     apply_minecraft_presets_for_system_with_resolution, apply_world_resolution_config,
@@ -44,7 +44,8 @@ use crate::system::drivers::{
     DriverInstallTask, DriverPackage, GpuDriverReport,
 };
 use crate::system::SystemInfo;
-use crate::tweaks::catalog::{all_tweaks, RiskLevel, TweakCategory};
+use crate::tweaks::catalog::{all_tweaks, compute_recommended_pagefile_mb, RiskLevel, TweakCategory};
+use crate::tweaks::ops::c_drive_free_gb;
 use crate::tweaks::{
     apply_all_applicable, apply_all_recommended, apply_tweak, revert_all_tweaks, revert_tweak,
 };
@@ -176,7 +177,10 @@ enum BgEvent {
     },
     RestorePointDone(Result<String, String>),
     JavaInstalled(Result<(PathBuf, String), String>),
-    FabricInstalled(Result<String, String>),
+    FabricInstalled {
+        backup_state: BackupState,
+        result: Result<String, String>,
+    },
     ModsInstalled(Result<String, String>),
     UpdateChecked {
         result: Result<Option<UpdateInfo>, String>,
@@ -810,11 +814,13 @@ impl OptimizerApp {
                             );
                             let mc_dir = self.current_mc_dir();
                             let kind = self.selected_launcher().kind;
-                            let prof_res = configure_launcher_java_profile(
+                            let prof_res = register_crpoptimizer_instance(
                                 kind,
                                 &mc_dir,
                                 &javaw,
+                                self.ram_mb,
                                 &args,
+                                None,
                                 &self.paths,
                                 &mut self.backup_state,
                             );
@@ -835,9 +841,14 @@ impl OptimizerApp {
                         Err(err) => self.push_status(format!("Instalare Java 25 eșuată: {}", err)),
                     }
                 }
-                BgEvent::FabricInstalled(res) => {
+                BgEvent::FabricInstalled {
+                    backup_state,
+                    result,
+                } => {
                     self.busy_label = None;
-                    match res {
+                    self.backup_state = backup_state;
+                    self.save_backups();
+                    match result {
                         Ok(msg) => self.push_status(msg),
                         Err(err) => self.push_status(format!("Instalare Fabric: {}", err)),
                     }
@@ -1151,11 +1162,13 @@ impl OptimizerApp {
         if let Ok(g) = enable_high_perf_gpu_for_java(&javaw, &mut self.backup_state) {
             self.push_status(g);
         }
-        match configure_launcher_java_profile(
+        match register_crpoptimizer_instance(
             kind,
             &mc_dir,
             &javaw,
+            self.ram_mb,
             &args,
+            None,
             &self.paths,
             &mut self.backup_state,
         ) {
@@ -1171,13 +1184,43 @@ impl OptimizerApp {
         if !self.guard_can_modify() || self.busy_label.is_some() {
             return;
         }
-        self.busy_label = Some("Se instalează profilul Fabric 26.3...".into());
+        self.busy_label = Some(format!(
+            "Se pregătește instanța '{}' (Fabric {} / MC {})...",
+            CRP_INSTANCE_NAME, TARGET_FABRIC_LOADER, TARGET_MC_VERSION
+        ));
+        let kind = self.selected_launcher().kind;
         let mc_dir = self.current_mc_dir();
+        let javaw = self.installed_javaw.clone().unwrap_or_default();
+        let ram_mb = self.ram_mb;
+        let args = build_jvm_args_for_system(
+            self.ram_mb,
+            self.gc_mode,
+            self.sys_info.total_ram_mb,
+            self.sys_info.logical_cores,
+        );
+        let paths = self.paths.clone();
+        let mut backup_state = self.backup_state.clone();
         let tx = self.tx.clone();
         let egui_ctx = ctx.clone();
         thread::spawn(move || {
-            let res = install_fabric_loader_profile(&mc_dir).map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::FabricInstalled(res));
+            let fabric_profile = fetch_fabric_loader_profile_json();
+            let result = match fabric_profile {
+                Ok(profile) => register_crpoptimizer_instance(
+                    kind,
+                    &mc_dir,
+                    &javaw,
+                    ram_mb,
+                    &args,
+                    Some(&profile),
+                    &paths,
+                    &mut backup_state,
+                ),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(BgEvent::FabricInstalled {
+                backup_state,
+                result,
+            });
             egui_ctx.request_repaint();
         });
     }
@@ -1421,6 +1464,7 @@ impl OptimizerApp {
         let sys_info = self.sys_info.clone();
         let mut backup_state = self.backup_state.clone();
         let selected_launcher = self.selected_launcher().clone();
+        let all_launchers = self.launchers.clone();
         let mc_dir = self.current_mc_dir();
         let any_launcher_detected = self.launchers.iter().any(|l| l.detected_on_disk);
         let mut installed_javaw = self.installed_javaw.clone();
@@ -1510,81 +1554,138 @@ impl OptimizerApp {
             }
 
             let mc_available = any_launcher_detected || mc_dir.exists();
+            let args = build_jvm_args_for_system(
+                ram_mb,
+                gc_mode,
+                sys_info.total_ram_mb,
+                sys_info.logical_cores,
+            );
+            let mut target_launchers: Vec<(crate::minecraft::launchers::LauncherKind, PathBuf)> =
+                Vec::new();
+            if mc_available {
+                target_launchers.push((selected_launcher.kind, mc_dir.clone()));
+            }
+            for l in &all_launchers {
+                if l.detected_on_disk && !l.kind.is_locked_client() {
+                    let already_listed = target_launchers
+                        .iter()
+                        .any(|(k, d)| *k == l.kind && *d == l.game_dir);
+                    if !already_listed {
+                        target_launchers.push((l.kind, l.game_dir.clone()));
+                    }
+                }
+            }
+
             if let Some(ref javaw) = installed_javaw {
                 match enable_high_perf_gpu_for_java(javaw, &mut backup_state) {
                     Ok(g) => summary.push(format!("GPU Java: {}", g)),
                     Err(e) => warnings.push(format!("GPU High-Performance Java: {}", e)),
                 }
-
-                if mc_available {
-                    let args = build_jvm_args_for_system(
-                        ram_mb,
-                        gc_mode,
-                        sys_info.total_ram_mb,
-                        sys_info.logical_cores,
-                    );
-                    match configure_launcher_java_profile(
-                        selected_launcher.kind,
-                        &mc_dir,
-                        javaw,
-                        &args,
-                        &paths,
-                        &mut backup_state,
-                    ) {
-                        Ok(msg) => summary.push(format!(
-                            "Launcher ({}): {}",
-                            selected_launcher.kind.display_name(),
-                            msg
-                        )),
-                        Err(e) => warnings.push(format!("Profil launcher: {}", e)),
-                    }
-                } else {
-                    warnings.push(
-                        "Nu a fost detectat încă un launcher Minecraft pe disc. Poți alege folderul jocului din tab-ul 3. Minecraft & Moduri.".into(),
-                    );
-                }
                 let _ = backup_state.save(&paths.backup_state_file);
             }
 
-            // Step 4/6: Fabric 26.3 + Verified Performance Mods + Balanced Preset
+            // Step 4/6: Register 'crpoptimizer' instance/version across all detected launchers,
+            // install verified Fabric 26.3 performance mods & balanced presets
             report_step(
                 4,
-                "Se instalează Fabric 26.3, modurile de performanță și presetul grafic...",
+                "Se creează instanțele 'crpoptimizer' (Fabric 26.3), modurile și preseturile...",
             );
-            if mc_available {
-                match install_fabric_loader_profile(&mc_dir) {
-                    Ok(msg) => summary.push(format!("Fabric 26.3: {}", msg)),
-                    Err(e) => warnings.push(format!("Fabric 26.3: {}", e)),
-                }
+            if !target_launchers.is_empty() {
+                let fabric_profile = match fetch_fabric_loader_profile_json() {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        warnings.push(format!("Fabric 26.3 metadata: {}", e));
+                        None
+                    }
+                };
+                let javaw_arg = installed_javaw.as_deref().unwrap_or_else(|| std::path::Path::new(""));
+                let mut registered_names: Vec<String> = Vec::new();
+                let mut processed_dirs: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
 
-                match install_curated_mods(&mc_dir, &curated_mods) {
-                    Ok(rep) => {
-                        summary.push(format!(
-                            "Moduri Fabric 26.3: {} instalate, {} deja prezente.",
-                            rep.installed.len(),
-                            rep.skipped.len()
-                        ));
-                        for err in rep.errors {
-                            warnings.push(format!("Mod: {}", err));
+                for (kind, dir) in &target_launchers {
+                    match register_crpoptimizer_instance(
+                        *kind,
+                        dir,
+                        javaw_arg,
+                        ram_mb,
+                        &args,
+                        fabric_profile.as_ref(),
+                        &paths,
+                        &mut backup_state,
+                    ) {
+                        Ok(_) => {
+                            let label = kind.display_name().to_string();
+                            if !registered_names.contains(&label) {
+                                registered_names.push(label);
+                            }
+                        }
+                        Err(e) => warnings.push(format!(
+                            "Instanță '{}' ({}): {}",
+                            CRP_INSTANCE_NAME,
+                            kind.display_name(),
+                            e
+                        )),
+                    }
+
+                    let dir_key = dir.to_string_lossy().to_ascii_lowercase();
+                    if processed_dirs.insert(dir_key) {
+                        match install_curated_mods(dir, &curated_mods) {
+                            Ok(rep) => {
+                                summary.push(format!(
+                                    "Moduri Fabric 26.3 ({}): {} instalate, {} deja prezente.",
+                                    dir.display(),
+                                    rep.installed.len(),
+                                    rep.skipped.len()
+                                ));
+                                for err in rep.errors {
+                                    warnings.push(format!("Mod ({}): {}", kind.display_name(), err));
+                                }
+                            }
+                            Err(e) => warnings.push(format!(
+                                "Instalare moduri ({}): {}",
+                                kind.display_name(),
+                                e
+                            )),
+                        }
+
+                        match apply_minecraft_presets_for_system_with_resolution(
+                            dir,
+                            preset_tier,
+                            sys_info.total_ram_mb,
+                            sys_info.logical_cores,
+                            Some(world_res_config),
+                            &paths,
+                            &mut backup_state,
+                        ) {
+                            Ok(msg) => summary.push(format!(
+                                "Preset grafic ({}): {}",
+                                kind.display_name(),
+                                msg
+                            )),
+                            Err(e) => warnings.push(format!(
+                                "Preset grafic ({}): {}",
+                                kind.display_name(),
+                                e
+                            )),
                         }
                     }
-                    Err(e) => warnings.push(format!("Instalare moduri: {}", e)),
                 }
 
-                match apply_minecraft_presets_for_system_with_resolution(
-                    &mc_dir,
-                    preset_tier,
-                    sys_info.total_ram_mb,
-                    sys_info.logical_cores,
-                    Some(world_res_config),
-                    &paths,
-                    &mut backup_state,
-                ) {
-                    Ok(msg) => summary.push(format!("Preset grafic: {}", msg)),
-                    Err(e) => warnings.push(format!("Preset grafic: {}", e)),
+                if !registered_names.is_empty() {
+                    summary.push(format!(
+                        "Instanța/Versiunea '{}' (Fabric {} / MC {}) a fost creată pentru: {}.",
+                        CRP_INSTANCE_NAME,
+                        TARGET_FABRIC_LOADER,
+                        TARGET_MC_VERSION,
+                        registered_names.join(", ")
+                    ));
                 }
                 let _ = backup_state.save(&paths.backup_state_file);
             } else {
+                warnings.push(
+                    "Nu a fost detectat încă un launcher Minecraft pe disc. Poți alege folderul jocului din tab-ul 3. Minecraft & Moduri.".into(),
+                );
                 summary.push(
                     "Minecraft & Moduri: sărit temporar până selectezi launcher-ul în 3. Minecraft & Moduri.".into(),
                 );
@@ -2722,6 +2823,24 @@ impl OptimizerApp {
                     ui.add_space(3.0);
                     ui.label(RichText::new(tweak.description_ro).size(12.5).color(INK_2));
 
+                    if tweak.id == "fixed_pagefile_4gb" {
+                        if let Some((init_mb, max_mb)) = compute_recommended_pagefile_mb(
+                            self.sys_info.total_ram_mb,
+                            c_drive_free_gb(),
+                        ) {
+                            let ram_gb = (self.sys_info.total_ram_mb as f64 / 1024.0).round() as u64;
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Configurație calculată automat pentru PC-ul tău ({} GB RAM): C:\\pagefile.sys {} MB -> {} MB",
+                                    ram_gb, init_mb, max_mb
+                                ))
+                                .size(12.0)
+                                .color(CYAN),
+                            );
+                        }
+                    }
+
                     if let Some(warn) = tweak.warning_ro {
                         ui.add_space(2.0);
                         ui.label(RichText::new(warn).size(12.0).color(WARNING));
@@ -2902,7 +3021,7 @@ impl OptimizerApp {
                     if self.installed_javaw.is_some()
                         && pixel_button(
                             ui,
-                            "Aplică profil Java + GPU pe launcher",
+                            &format!("Aplică/creează instanța '{}' pe launcher", CRP_INSTANCE_NAME),
                             PixelBtnKind::Stone,
                         )
                         .clicked()
@@ -2978,9 +3097,10 @@ impl OptimizerApp {
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(
-                        "Toate cele 21 de moduri sunt verificate pentru Fabric 26.3 (inclusiv crppackoptimizer 1.4.0 și fastboot26 1.0.0) și descărcate oficial cu verificare strictă SHA-256 și SHA-512. ImmediatelyFast și EntityCulling sunt excluse permanent pentru compatibilitate.",
-                    )
+                    RichText::new(format!(
+                        "Creează versiunea/instanța dedicată '{}' (Fabric {} / MC {}) în launcher-ul selectat (Official, TLauncher, SKLauncher, Modrinth App, Prism, MultiMC, ATLauncher, CurseForge). Toate cele 21 de moduri (inclusiv crppackoptimizer 1.4.0 și fastboot26 1.0.0) sunt verificate SHA-256 și SHA-512; ImmediatelyFast și EntityCulling sunt excluse permanent.",
+                        CRP_INSTANCE_NAME, TARGET_FABRIC_LOADER, TARGET_MC_VERSION
+                    ))
                     .size(12.5)
                     .color(INK_2),
                 );
@@ -2993,8 +3113,8 @@ impl OptimizerApp {
                             pixel_button(
                                 ui,
                                 &format!(
-                                    "Instalează Fabric {} (MC {})",
-                                    TARGET_FABRIC_LOADER, TARGET_MC_VERSION
+                                    "Creează instanța '{}' (Fabric {} / MC {})",
+                                    CRP_INSTANCE_NAME, TARGET_FABRIC_LOADER, TARGET_MC_VERSION
                                 ),
                                 PixelBtnKind::Primary,
                             )

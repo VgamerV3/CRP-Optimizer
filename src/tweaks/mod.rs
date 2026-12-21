@@ -6,13 +6,13 @@ use crate::minecraft::java::find_installed_temurin_25;
 use crate::minecraft::launchers::EnvRoots;
 use crate::paths::AppPaths;
 use crate::system::SystemInfo;
-use catalog::{all_tweaks, TweakDef};
+use catalog::{all_tweaks, compute_recommended_pagefile_mb, TweakDef};
 use ops::{
     apply_defender_minecraft_exclusions, apply_msi_mode_on_gpu_and_nic,
     apply_nic_interrupt_steering_off, apply_nic_max_buffers, apply_ntfs_disable_last_access,
     apply_registry_value, apply_tcp_nodelay_ack, apply_tcp_stack_autotuning,
-    apply_wifi_nic_power_latency, disable_scheduled_task, restore_entry, set_service_start_type,
-    stop_onedrive_process_only, stop_service_best_effort, TweakOpError,
+    apply_wifi_nic_power_latency, c_drive_free_gb, disable_scheduled_task, restore_entry,
+    set_service_start_type, stop_onedrive_process_only, stop_service_best_effort, TweakOpError,
 };
 
 pub fn apply_tweak(
@@ -33,6 +33,16 @@ pub fn apply_tweak(
 
     let entries = execute_tweak_ops(tweak_id, sys)?;
     backup_state.record_tweak_if_absent(tweak_id, entries);
+    if tweak_id == "fixed_pagefile_4gb" {
+        if let Some((init_mb, max_mb)) =
+            compute_recommended_pagefile_mb(sys.total_ram_mb, c_drive_free_gb())
+        {
+            return Ok(format!(
+                "Aplicat: Pagefile optimizat (C:\\pagefile.sys {} - {} MB)",
+                init_mb, max_mb
+            ));
+        }
+    }
     Ok(format!("Aplicat: {}", tweak.name_ro))
 }
 
@@ -170,12 +180,20 @@ fn execute_tweak_ops(tweak_id: &str, sys: &SystemInfo) -> Result<Vec<BackupEntry
         }
 
         "fixed_pagefile_4gb" => {
+            let (init_mb, max_mb) =
+                compute_recommended_pagefile_mb(sys.total_ram_mb, c_drive_free_gb()).ok_or_else(
+                    || {
+                        TweakOpError::Failed(
+                            "Necesită cel puțin 12 GB liberi pe discul C:.".into(),
+                        )
+                    },
+                )?;
             let mm = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
             entries.push(apply_registry_value(
                 RegHive::Hklm,
                 mm,
                 "PagingFiles",
-                &RegValueData::MultiSz(vec!["C:\\pagefile.sys 4096 4096".into()]),
+                &RegValueData::MultiSz(vec![format!("C:\\pagefile.sys {} {}", init_mb, max_mb)]),
             )?);
         }
 
@@ -928,16 +946,37 @@ mod tests {
     }
 
     #[test]
+    fn pagefile_scales_across_all_ram_and_disk_tiers() {
+        assert_eq!(compute_recommended_pagefile_mb(4096, 11), None);
+        assert_eq!(compute_recommended_pagefile_mb(16384, 8), None);
+        assert_eq!(compute_recommended_pagefile_mb(4096, 12), Some((4096, 4096)));
+        assert_eq!(compute_recommended_pagefile_mb(4096, 100), Some((4096, 4096)));
+        assert_eq!(compute_recommended_pagefile_mb(6144, 100), Some((6144, 6144)));
+        assert_eq!(compute_recommended_pagefile_mb(8192, 100), Some((8192, 8192)));
+        assert_eq!(compute_recommended_pagefile_mb(16384, 100), Some((8192, 12288)));
+        assert_eq!(compute_recommended_pagefile_mb(32768, 100), Some((8192, 8192)));
+        assert_eq!(compute_recommended_pagefile_mb(65536, 100), Some((4096, 8192)));
+        // Tight C: free space caps growth at 25% of free GiB
+        assert_eq!(compute_recommended_pagefile_mb(16384, 20), Some((5120, 5120)));
+        assert_eq!(compute_recommended_pagefile_mb(16384, 32), Some((8192, 8192)));
+    }
+
+    #[test]
     fn low_ram_4gb_enables_fixed_pagefile_and_disables_sysmain() {
         let low = mock_sys(GpuVendor::Intel, false, 4096);
-        let high = mock_sys(GpuVendor::Nvidia, false, 16384);
+        let mid = mock_sys(GpuVendor::Nvidia, false, 16384);
+        let high = mock_sys(GpuVendor::Nvidia, false, 32768);
+        let ultra = mock_sys(GpuVendor::Nvidia, false, 65536);
 
         let pf = find_tweak("fixed_pagefile_4gb").unwrap();
         assert!(pf.applicability(&low).0);
-        assert!(!pf.applicability(&high).0);
+        assert!(pf.applicability(&mid).0);
+        assert!(pf.applicability(&high).0);
+        assert!(pf.applicability(&ultra).0);
 
         let mut state = BackupState::default();
-        apply_tweak("fixed_pagefile_4gb", &low, &mut state).unwrap();
+        let pf_msg = apply_tweak("fixed_pagefile_4gb", &low, &mut state).unwrap();
+        assert!(pf_msg.contains("4096"));
         apply_tweak("modern_memory_mgmt", &low, &mut state).unwrap();
         apply_tweak("disable_widgets_news", &low, &mut state).unwrap();
         apply_tweak("disable_background_uwp_apps", &low, &mut state).unwrap();

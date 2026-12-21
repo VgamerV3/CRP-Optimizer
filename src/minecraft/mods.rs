@@ -2,8 +2,10 @@ use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
+use crate::minecraft::launchers::{LauncherKind, CRP_VERSION_ID};
 use crate::security::{
     build_strict_client, is_allowed_https_url, verify_sha256_bytes, verify_sha512_bytes,
     DOWNLOAD_ALLOWED_HOSTS,
@@ -339,9 +341,8 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
     ]
 }
 
-/// Installs the official Fabric Loader 0.20.1 profile JSON for Minecraft 26.3 into
-/// `<mc_dir>/versions/fabric-loader-0.20.1-26.3/`.
-pub fn install_fabric_loader_profile(mc_dir: &Path) -> Result<String, ModInstallError> {
+/// Fetches the official Fabric Loader 0.20.1 profile JSON for Minecraft 26.3.
+pub fn fetch_fabric_loader_profile_json() -> Result<Value, ModInstallError> {
     let url = format!(
         "https://meta.fabricmc.net/v2/versions/loader/{}/{}/profile/json",
         TARGET_MC_VERSION, TARGET_FABRIC_LOADER
@@ -358,25 +359,74 @@ pub fn install_fabric_loader_profile(mc_dir: &Path) -> Result<String, ModInstall
     }
 
     let profile_text = resp.text().map_err(|_| ModInstallError::Network)?;
-    let _: serde_json::Value =
+    let parsed: Value =
         serde_json::from_str(&profile_text).map_err(|_| ModInstallError::Network)?;
+    Ok(parsed)
+}
 
-    let version_id = format!(
-        "fabric-loader-{}-{}",
-        TARGET_FABRIC_LOADER, TARGET_MC_VERSION
-    );
-    let version_dir = mc_dir.join("versions").join(&version_id);
+/// Writes a Fabric profile JSON named `crpoptimizer` to
+/// `<mc_dir>/versions/crpoptimizer/crpoptimizer.json`.
+pub fn write_fabric_version_json_named(
+    mc_dir: &Path,
+    profile_json: &Value,
+) -> Result<std::path::PathBuf, ModInstallError> {
+    let mut cloned = profile_json.clone();
+    let obj = cloned
+        .as_object_mut()
+        .ok_or_else(|| ModInstallError::Io("Format JSON invalid pentru profilul Fabric.".into()))?;
+    obj.insert("id".into(), Value::String(CRP_VERSION_ID.to_string()));
+
+    let version_dir = mc_dir.join("versions").join(CRP_VERSION_ID);
     fs::create_dir_all(&version_dir).map_err(|e| ModInstallError::Io(e.to_string()))?;
 
-    let json_path = version_dir.join(format!("{}.json", version_id));
-    fs::write(&json_path, profile_text).map_err(|e| ModInstallError::Io(e.to_string()))?;
+    let json_path = version_dir.join(format!("{}.json", CRP_VERSION_ID));
+    let formatted =
+        serde_json::to_string_pretty(&cloned).map_err(|e| ModInstallError::Io(e.to_string()))?;
+    fs::write(&json_path, formatted).map_err(|e| ModInstallError::Io(e.to_string()))?;
+    Ok(json_path)
+}
 
+/// Installs the official Fabric Loader 0.20.1 profile JSON for Minecraft 26.3 as the
+/// named version `crpoptimizer` into `<mc_dir>/versions/crpoptimizer/crpoptimizer.json`.
+pub fn install_fabric_loader_profile(mc_dir: &Path) -> Result<String, ModInstallError> {
+    let profile = fetch_fabric_loader_profile_json()?;
+    let json_path = write_fabric_version_json_named(mc_dir, &profile)?;
     Ok(format!(
-        "Fabric Loader {} pentru Minecraft {} a fost instalat în {}.",
+        "Versiunea '{}' (Fabric {} / MC {}) a fost instalată în {}.",
+        CRP_VERSION_ID,
         TARGET_FABRIC_LOADER,
         TARGET_MC_VERSION,
-        version_dir.display()
+        json_path.display()
     ))
+}
+
+/// Prepares Fabric Loader metadata for the chosen launcher kind.
+pub fn install_fabric_for_launcher(
+    kind: LauncherKind,
+    game_dir: &Path,
+) -> Result<String, ModInstallError> {
+    match kind {
+        LauncherKind::Official
+        | LauncherKind::TLauncher
+        | LauncherKind::SKLauncher
+        | LauncherKind::MohistOrCustom => install_fabric_loader_profile(game_dir),
+        LauncherKind::ModrinthApp
+        | LauncherKind::PrismLauncher
+        | LauncherKind::MultiMc
+        | LauncherKind::ATLauncher
+        | LauncherKind::CurseForge => {
+            fs::create_dir_all(game_dir.join("mods"))
+                .map_err(|e| ModInstallError::Io(e.to_string()))?;
+            Ok(format!(
+                "Folderul instanței '{}' pentru {} a fost pregătit (Fabric {} / MC {}).",
+                CRP_VERSION_ID,
+                kind.display_name(),
+                TARGET_FABRIC_LOADER,
+                TARGET_MC_VERSION
+            ))
+        }
+        _ => install_fabric_loader_profile(game_dir),
+    }
 }
 
 #[derive(Debug, Clone, Default)]

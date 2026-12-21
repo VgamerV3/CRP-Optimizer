@@ -3,10 +3,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde_json::Value;
 use thiserror::Error;
 
 use crate::backup::{BackupState, RegHive, RegValueData};
+use crate::minecraft::instances::register_crpoptimizer_instance;
 use crate::minecraft::launchers::LauncherKind;
 use crate::paths::AppPaths;
 use crate::security::{
@@ -290,8 +290,8 @@ pub fn enable_high_perf_gpu_for_java(
     ))
 }
 
-/// Configures the selected launcher's profile with Temurin Java 25 and optimized JVM arguments.
-/// Backs up `launcher_profiles.json` before editing. For locked launchers, returns clear instructions.
+/// Configures the selected launcher's `crpoptimizer` instance/profile with Temurin Java 25
+/// and optimized JVM arguments. Backs up launcher configs before editing.
 pub fn configure_launcher_java_profile(
     kind: LauncherKind,
     game_dir: &Path,
@@ -300,75 +300,31 @@ pub fn configure_launcher_java_profile(
     paths: &AppPaths,
     backup_state: &mut BackupState,
 ) -> Result<String, JavaError> {
-    if !kind.supports_auto_profile_config() {
-        return Ok(format!(
-            "{} foloseste profil gestionat propriu. Copiaza calea Java ({}) si argumentele JVM in setarile launcher-ului.",
-            kind.display_name(),
-            javaw_path.display()
-        ));
-    }
-
-    let profiles_file = game_dir.join("launcher_profiles.json");
-    if !profiles_file.exists() {
-        return Ok(format!(
-            "Nu a fost gasit launcher_profiles.json in {}. Deschide launcher-ul o data sau copiaza manual calea Java 25.",
-            game_dir.display()
-        ));
-    }
-
-    let backup_slot = paths.backup_file_slot("launcher_profiles", &profiles_file);
-    backup_state
-        .backup_file_once("launcher_profiles_json", &profiles_file, &backup_slot)
-        .map_err(|e| JavaError::Io(e.to_string()))?;
-
-    let raw = fs::read_to_string(&profiles_file).map_err(|e| JavaError::Io(e.to_string()))?;
-    let mut root: Value =
-        serde_json::from_str(&raw).map_err(|e| JavaError::Io(e.to_string()))?;
-
-    let profiles = root
-        .as_object_mut()
-        .ok_or_else(|| JavaError::Io("Format JSON invalid in launcher_profiles.json".into()))?
-        .entry("profiles")
-        .or_insert_with(|| serde_json::json!({}));
-
-    if let Some(map) = profiles.as_object_mut() {
-        let profile = map
-            .entry("cartier-rp-26.3".to_string())
-            .or_insert_with(|| {
-                serde_json::json!({
-                    "name": "Cartier RP (Fabric 26.3 - Optimizat)",
-                    "type": "custom",
-                    "lastVersionId": "fabric-loader-0.20.1-26.3",
-                    "icon": "Furnace"
-                })
-            });
-
-        if let Some(obj) = profile.as_object_mut() {
-            obj.insert(
-                "javaDir".into(),
-                Value::String(javaw_path.to_string_lossy().to_string()),
-            );
-            obj.insert("javaArgs".into(), Value::String(jvm_args.to_string()));
-            obj.insert(
-                "lastVersionId".into(),
-                Value::String("fabric-loader-0.20.1-26.3".into()),
-            );
-        }
-    }
-
-    let formatted =
-        serde_json::to_string_pretty(&root).map_err(|e| JavaError::Io(e.to_string()))?;
-    fs::write(&profiles_file, formatted).map_err(|e| JavaError::Io(e.to_string()))?;
-
-    Ok(format!(
-        "Profilul 'Cartier RP (Fabric 26.3 - Optimizat)' a fost configurat in {} (backup original salvat).",
-        profiles_file.display()
-    ))
+    let ram_mb = jvm_args
+        .split_whitespace()
+        .find_map(|tok| {
+            tok.strip_prefix("-Xmx")
+                .and_then(|s| s.strip_suffix('M').or_else(|| s.strip_suffix('m')))
+                .and_then(|n| n.parse::<u64>().ok())
+        })
+        .unwrap_or(4096);
+    register_crpoptimizer_instance(
+        kind,
+        game_dir,
+        javaw_path,
+        ram_mb,
+        jvm_args,
+        None,
+        paths,
+        backup_state,
+    )
+    .map_err(JavaError::Io)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use tempfile::tempdir;
 
     #[test]
@@ -442,17 +398,22 @@ mod tests {
             &mut state,
         )
         .unwrap();
-        assert!(msg.contains("Cartier RP"));
+        assert!(msg.contains("crpoptimizer"));
 
         let updated: Value =
             serde_json::from_str(&fs::read_to_string(&profiles).unwrap()).unwrap();
-        assert!(updated["profiles"]["cartier-rp-26.3"].is_object());
+        assert!(updated["profiles"]["crpoptimizer"].is_object());
+        assert_eq!(updated["profiles"]["crpoptimizer"]["name"], "crpoptimizer");
+        assert_eq!(
+            updated["profiles"]["crpoptimizer"]["lastVersionId"],
+            "crpoptimizer"
+        );
         assert!(updated["profiles"]["latest-release"].is_object());
 
         // Restore must bring back exact original file
         assert!(state.restore_file("launcher_profiles_json").unwrap());
         let restored: Value =
             serde_json::from_str(&fs::read_to_string(&profiles).unwrap()).unwrap();
-        assert!(restored["profiles"]["cartier-rp-26.3"].is_null());
+        assert!(restored["profiles"]["crpoptimizer"].is_null());
     }
 }

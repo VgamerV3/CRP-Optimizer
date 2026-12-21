@@ -1,6 +1,6 @@
 [package]
 name = "crp-optimizer"
-version = "1.0.6"
+version = "1.0.7"
 edition = "2021"
 description = "Safe, reversible Windows 10/11 PC and Minecraft optimizer for Cartier RP"
 authors = ["Cartier RP <dev@cartier-rp.com>"]
@@ -28,6 +28,7 @@ chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
 open = "5"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 sysinfo = "0.31"
 semver = "1"
 thiserror = "2"

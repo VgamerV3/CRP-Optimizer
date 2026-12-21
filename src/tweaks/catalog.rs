@@ -66,6 +66,34 @@ pub struct TweakDef {
     pub warning_ro: Option<&'static str>,
 }
 
+/// Calculates an adaptive C:\pagefile.sys (initial_mb, max_mb) sizing from host RAM
+/// and free space on C:. Returns `None` when free space is below 12 GiB.
+pub fn compute_recommended_pagefile_mb(total_ram_mb: u64, free_c_gb: u64) -> Option<(u64, u64)> {
+    if free_c_gb < 12 {
+        return None;
+    }
+
+    let (base_init, base_max) = if total_ram_mb <= 4_608 {
+        (4096, 4096)
+    } else if total_ram_mb <= 6_144 {
+        (6144, 6144)
+    } else if total_ram_mb <= 9_216 {
+        (8192, 8192)
+    } else if total_ram_mb <= 18_432 {
+        (8192, 12288)
+    } else if total_ram_mb <= 36_864 {
+        (8192, 8192)
+    } else {
+        (4096, 8192)
+    };
+
+    // Cap pagefile growth at 25% of free C: space (rounded down to GiB), with a 4096 MB floor.
+    let max_safe_mb = (free_c_gb / 4).saturating_mul(1024).max(4096);
+    let max_mb = base_max.min(max_safe_mb).max(4096);
+    let init_mb = base_init.min(max_mb).max(4096);
+    Some((init_mb, max_mb))
+}
+
 impl TweakDef {
     /// Checks if this tweak is applicable to the detected machine hardware.
     pub fn applicability(&self, sys: &SystemInfo) -> (bool, Option<&'static str>) {
@@ -91,12 +119,12 @@ impl TweakDef {
                 }
             }
             "fixed_pagefile_4gb" => {
-                if sys.total_ram_mb <= 6_144 && c_drive_free_gb() >= 16 {
+                if compute_recommended_pagefile_mb(sys.total_ram_mb, c_drive_free_gb()).is_some() {
                     (true, None)
                 } else {
                     (
                         false,
-                        Some("Disponibil doar pe sisteme cu <= 6 GB RAM și cel puțin 16 GB liberi pe discul C:."),
+                        Some("Necesită cel puțin 12 GB liberi pe discul C: pentru configurarea sigură a pagefile-ului."),
                     )
                 }
             }
@@ -128,12 +156,12 @@ pub fn all_tweaks() -> Vec<TweakDef> {
         },
         TweakDef {
             id: "fixed_pagefile_4gb",
-            name_ro: "Pagefile fix contiguu 4096 MB (PC-uri <= 6 GB RAM)",
-            description_ro: "Configurează un fișier de paginare fix de 4096 MB pe C: (C:\\pagefile.sys 4096 4096) pentru a preveni blocajele de redimensionare a memoriei virtuale și crash-urile OOM pe sisteme cu 4-6 GB RAM.",
+            name_ro: "Pagefile optimizat (calculat automat după hardware)",
+            description_ro: "Configurează dimensiunea optimă a fișierului de paginare C:\\pagefile.sys în funcție de memoria RAM și spațiul liber pe C: pentru a elimina blocajele de redimensionare și crash-urile OOM pe orice sistem (4 GB - 64+ GB RAM).",
             category: TweakCategory::MemoryAndStorage,
             risk: RiskLevel::Moderate,
             recommended: true,
-            warning_ro: Some("Moderat: necesită repornire PC și rezervă 4 GB pe discul C:. Complet reversibil la valorile originale."),
+            warning_ro: Some("Moderat: necesită repornire PC. Dimensiunea este calculată automat și limitată la cel mult 25% din spațiul liber de pe C:. Complet reversibil la valorile originale."),
         },
         TweakDef {
             id: "storage_memory_opt",
