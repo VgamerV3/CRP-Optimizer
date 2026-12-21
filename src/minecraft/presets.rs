@@ -1029,6 +1029,8 @@ mod tests {
             has_touchscreen: false,
             is_admin: true,
             hwid: "a".repeat(64),
+            device_name: "TEST-PC (Desktop)".into(),
+            is_laptop: false,
         }
     }
 

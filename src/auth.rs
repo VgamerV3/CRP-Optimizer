@@ -152,6 +152,8 @@ impl std::fmt::Debug for StoredSession {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryPayload {
     pub hwid: String,
+    #[serde(rename = "deviceName", skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     #[serde(rename = "osName")]
     pub os_name: String,
     #[serde(rename = "osBuild", skip_serializing_if = "Option::is_none")]
@@ -208,6 +210,7 @@ impl TelemetryPayload {
         let gpu_model = sanitize_text(&sys.gpu_model, 160);
         Self {
             hwid: sys.hwid.clone(),
+            device_name: sanitize_optional_text(&sys.device_name, 80),
             os_name: if os_name.is_empty() {
                 "Windows".into()
             } else {
@@ -410,6 +413,106 @@ pub fn revoke_auth(token: &str) -> Result<(), AuthError> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountDevice {
+    #[serde(default, alias = "deviceKey", alias = "device_key")]
+    pub device_key: String,
+    #[serde(default, alias = "tokenId", alias = "token_id")]
+    pub token_id: String,
+    #[serde(default, alias = "deviceName", alias = "device_name")]
+    pub device_name: String,
+    #[serde(default, alias = "hwidPrefix", alias = "hwid_prefix")]
+    pub hwid_prefix: Option<String>,
+    #[serde(default, alias = "osName", alias = "os_name")]
+    pub os_name: Option<String>,
+    #[serde(default, alias = "osBuild", alias = "os_build")]
+    pub os_build: Option<String>,
+    #[serde(default, alias = "cpuModel", alias = "cpu_model")]
+    pub cpu_model: Option<String>,
+    #[serde(default, alias = "cpuCoresTotal", alias = "cpu_cores_total")]
+    pub cpu_cores_total: Option<usize>,
+    #[serde(default, alias = "gpuModel", alias = "gpu_model")]
+    pub gpu_model: Option<String>,
+    #[serde(default, alias = "gpuVramMb", alias = "gpu_vram_mb")]
+    pub gpu_vram_mb: Option<u64>,
+    #[serde(default, alias = "ramTotalMb", alias = "ram_total_mb")]
+    pub ram_total_mb: Option<u64>,
+    #[serde(default)]
+    pub launcher: Option<String>,
+    #[serde(default, alias = "appVersion", alias = "app_version")]
+    pub app_version: Option<String>,
+    #[serde(default, alias = "lastSeenAt", alias = "last_seen_at")]
+    pub last_seen_at: Option<String>,
+    #[serde(default, alias = "isCurrentToken", alias = "is_current_token")]
+    pub is_current_token: bool,
+    #[serde(default, alias = "isRevoked", alias = "is_revoked")]
+    pub is_revoked: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DevicesWireResponse {
+    #[serde(default)]
+    devices: Vec<AccountDevice>,
+}
+
+pub fn is_local_device(device: &AccountDevice, local_hwid: &str) -> bool {
+    if let Some(prefix) = device.hwid_prefix.as_deref() {
+        let p = prefix.trim().to_ascii_lowercase();
+        let h = local_hwid.trim().to_ascii_lowercase();
+        if p.len() >= 8 && h.starts_with(&p) {
+            return true;
+        }
+        return false;
+    }
+    device.is_current_token
+}
+
+pub fn has_different_hardware(device: &AccountDevice, local_sys: &SystemInfo) -> bool {
+    let cpu_diff = device
+        .cpu_model
+        .as_deref()
+        .map(|c| {
+            !c.trim().is_empty()
+                && !c.trim().eq_ignore_ascii_case(local_sys.cpu_model.trim())
+        })
+        .unwrap_or(false);
+    let gpu_diff = device
+        .gpu_model
+        .as_deref()
+        .map(|g| {
+            !g.trim().is_empty()
+                && !g.trim().eq_ignore_ascii_case(local_sys.gpu_model.trim())
+        })
+        .unwrap_or(false);
+    let ram_diff = device
+        .ram_total_mb
+        .map(|r| r > 0 && r.abs_diff(local_sys.total_ram_mb) > 512)
+        .unwrap_or(false);
+    cpu_diff || gpu_diff || ram_diff
+}
+
+pub fn fetch_account_devices(token: &str) -> Result<Vec<AccountDevice>, AuthError> {
+    let url = format!("{}/api/optimizer/devices", API_BASE_URL);
+    let client = build_strict_client(CARTIER_ALLOWED_HOSTS, 15).map_err(|_| AuthError::Network)?;
+
+    let resp = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .map_err(|_| AuthError::Network)?;
+
+    let code = resp.status().as_u16();
+    if code == 404 {
+        return Ok(Vec::new());
+    }
+    if !resp.status().is_success() {
+        return Err(map_http_status_error(code));
+    }
+
+    let wire: DevicesWireResponse = resp.json().map_err(|_| AuthError::InvalidResponse)?;
+    Ok(wire.devices)
+}
+
 pub fn send_telemetry(
     token: &str,
     payload: &TelemetryPayload,
@@ -429,10 +532,27 @@ pub fn send_telemetry(
         .map_err(|_| AuthError::Network)?;
 
     if resp.status().is_success() {
-        Ok(())
-    } else {
-        Err(map_http_status_error(resp.status().as_u16()))
+        return Ok(());
     }
+
+    let status = resp.status().as_u16();
+    if status == 400 && payload.device_name.is_some() {
+        // Fallback for older website deployments whose strict schema predates `deviceName`.
+        let mut fallback = payload.clone();
+        fallback.device_name = None;
+        let retry = client
+            .post(&url)
+            .bearer_auth(token)
+            .json(&fallback)
+            .send()
+            .map_err(|_| AuthError::Network)?;
+        if retry.status().is_success() {
+            return Ok(());
+        }
+        return Err(map_http_status_error(retry.status().as_u16()));
+    }
+
+    Err(map_http_status_error(status))
 }
 
 pub fn save_session(path: &Path, session: &StoredSession) -> Result<(), AuthError> {
@@ -1129,6 +1249,7 @@ mod tests {
     fn telemetry_serializes_exact_camel_case_contract_and_checks_consent() {
         let payload = TelemetryPayload {
             hwid: "0".repeat(64),
+            device_name: Some("LAPTOP-TEST (Laptop)".into()),
             os_name: "Windows 11".into(),
             os_build: Some("22631".into()),
             cpu_model: "Intel i5-12450HX".into(),
@@ -1140,12 +1261,13 @@ mod tests {
             gpu_vram_mb: Some(4096),
             launcher: Some("Official".into()),
             java_version: Some("Temurin 25".into()),
-            app_version: "1.0.0".into(),
+            app_version: "1.0.16".into(),
             applied_tweaks: vec!["optimize_fps_input_lag".into()],
             game_mode_active: true,
         };
 
         let val = serde_json::to_value(&payload).unwrap();
+        assert_eq!(val["deviceName"], "LAPTOP-TEST (Laptop)");
         assert_eq!(val["osName"], "Windows 11");
         assert_eq!(val["osBuild"], "22631");
         assert_eq!(val["cpuModel"], "Intel i5-12450HX");
@@ -1156,11 +1278,67 @@ mod tests {
         assert_eq!(val["gpuModel"], "RTX 3050");
         assert_eq!(val["gpuVramMb"], 4096);
         assert_eq!(val["javaVersion"], "Temurin 25");
-        assert_eq!(val["appVersion"], "1.0.0");
+        assert_eq!(val["appVersion"], "1.0.16");
         assert_eq!(val["appliedTweaks"][0], "optimize_fps_input_lag");
         assert_eq!(val["gameModeActive"], true);
 
         let err = send_telemetry("fake_token", &payload, false).unwrap_err();
         assert!(matches!(err, AuthError::ConsentRequired));
+    }
+
+    #[test]
+    fn parses_account_devices_and_detects_local_and_different_hardware() {
+        let json = r#"{
+            "ok": true,
+            "devices": [
+                {
+                    "deviceKey": "hwid:abcdef0123456789ffff",
+                    "tokenId": "tok-1",
+                    "deviceName": "DESKTOP-MAIN (Desktop)",
+                    "hwidPrefix": "abcdef0123456789",
+                    "osName": "Windows 11 Pro",
+                    "cpuModel": "Intel Core i7-13700K",
+                    "cpuCoresTotal": 24,
+                    "gpuModel": "RTX 4070",
+                    "gpuVramMb": 12288,
+                    "ramTotalMb": 32768,
+                    "appVersion": "1.0.16",
+                    "lastSeenAt": "2026-12-21T18:00:00.000Z",
+                    "isCurrentToken": true,
+                    "isRevoked": false
+                },
+                {
+                    "deviceKey": "hwid:9999888877776666aaaa",
+                    "tokenId": "tok-2",
+                    "deviceName": "LAPTOP-TRAVEL (Laptop)",
+                    "hwidPrefix": "9999888877776666",
+                    "osName": "Windows 10 Home",
+                    "cpuModel": "Intel Core i5-12450HX",
+                    "cpuCoresTotal": 12,
+                    "gpuModel": "RTX 4060 Laptop GPU",
+                    "gpuVramMb": 8192,
+                    "ramTotalMb": 16384,
+                    "appVersion": "1.0.16",
+                    "lastSeenAt": "2026-12-21T15:00:00.000Z",
+                    "isCurrentToken": false,
+                    "isRevoked": false
+                }
+            ]
+        }"#;
+
+        let wire: DevicesWireResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(wire.devices.len(), 2);
+
+        let local_hwid = "abcdef01234567890000111122223333444455556666777788889999aaaabbbb";
+        assert!(is_local_device(&wire.devices[0], local_hwid));
+        assert!(!is_local_device(&wire.devices[1], local_hwid));
+
+        let mut sys = SystemInfo::detect();
+        sys.cpu_model = "Intel Core i7-13700K".into();
+        sys.gpu_model = "RTX 4070".into();
+        sys.total_ram_mb = 32768;
+
+        assert!(!has_different_hardware(&wire.devices[0], &sys));
+        assert!(has_different_hardware(&wire.devices[1], &sys));
     }
 }

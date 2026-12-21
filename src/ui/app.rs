@@ -11,9 +11,10 @@ use egui::{
 };
 
 use crate::auth::{
-    clear_session, load_session, poll_device_auth, revoke_auth, save_session, send_telemetry,
-    start_device_auth, AuthError, DeviceAuthStart, LoopbackAuthListener, LoopbackOutcome,
-    PollResult, StoredSession, TelemetryPayload, MANUAL_AUTH_URL,
+    clear_session, fetch_account_devices, has_different_hardware, is_local_device, load_session,
+    poll_device_auth, revoke_auth, save_session, send_telemetry, start_device_auth, AccountDevice,
+    AuthError, DeviceAuthStart, LoopbackAuthListener, LoopbackOutcome, PollResult, StoredSession,
+    TelemetryPayload, MANUAL_AUTH_URL,
 };
 use crate::backup::{create_system_restore_point, BackupState};
 use crate::gamemode::{CloseCandidate, GameModeController, GameModeReport};
@@ -164,6 +165,8 @@ enum BgEvent {
         outcome: LoopbackOutcome,
     },
     SessionRevoked(String),
+    TelemetrySent,
+    AccountDevicesLoaded(Result<Vec<AccountDevice>, String>),
     AutoSetupProgress {
         step: u8,
         total: u8,
@@ -225,6 +228,12 @@ pub struct OptimizerApp {
     last_poll_at: Option<Instant>,
     poll_in_flight: bool,
     consent_checkbox: bool,
+
+    // Multi-device & hardware-change tracking
+    account_devices: Vec<AccountDevice>,
+    devices_loading: bool,
+    devices_error: Option<String>,
+    hardware_change_notice: Option<String>,
 
     // One-click full auto-setup state
     include_gpu_drivers_in_auto: bool,
@@ -412,7 +421,23 @@ impl OptimizerApp {
 
         let curated_mods = curated_mods_for_ultra_low(preset_tier == PresetTier::UltraLow);
         let mod_sync_status = inspect_instance_mod_sync(std::path::Path::new(&custom_mc_dir), &curated_mods);
-        let app = Self {
+
+        let current_hw_sig = sys_info.hardware_signature();
+        let hardware_change_notice = match (&prefs.last_known_hwid, &prefs.last_hardware_signature) {
+            (Some(prev_hwid), _) if prev_hwid != &sys_info.hwid => {
+                let msg = "Dispozitiv nou detectat! Profilul hardware a fost actualizat automat pentru acest PC.".to_string();
+                status_log.insert(0, msg.clone());
+                Some(msg)
+            }
+            (_, Some(prev_sig)) if prev_sig != &current_hw_sig => {
+                let msg = "Modificare hardware detectată (CPU / GPU / RAM). Specificațiile vor fi sincronizate automat.".to_string();
+                status_log.insert(0, msg.clone());
+                Some(msg)
+            }
+            _ => None,
+        };
+
+        let mut app = Self {
             paths,
             sys_info,
             backup_state,
@@ -430,6 +455,10 @@ impl OptimizerApp {
             last_poll_at: None,
             poll_in_flight: false,
             consent_checkbox,
+            account_devices: Vec::new(),
+            devices_loading: false,
+            devices_error: None,
+            hardware_change_notice,
             include_gpu_drivers_in_auto,
             auto_setup_progress: None,
             auto_setup_summary,
@@ -472,7 +501,13 @@ impl OptimizerApp {
             busy_label: None,
             status_log,
         };
+        if prefs.last_known_hwid.as_deref() != Some(app.sys_info.hwid.as_str())
+            || prefs.last_hardware_signature.as_deref() != Some(current_hw_sig.as_str())
+        {
+            app.save_user_prefs();
+        }
         app.send_telemetry_if_consented();
+        app.refresh_account_devices();
         app
     }
 
@@ -549,6 +584,8 @@ impl OptimizerApp {
             world_res_target_fps: Some(self.world_res_config.target_fps),
             world_res_user_customized: self.world_res_user_customized,
             include_gpu_drivers_in_auto: self.include_gpu_drivers_in_auto,
+            last_known_hwid: Some(self.sys_info.hwid.clone()),
+            last_hardware_signature: Some(self.sys_info.hardware_signature()),
         };
         if let Err(e) = prefs.save(&self.paths.settings_file) {
             self.push_status(format!(
@@ -637,10 +674,45 @@ impl OptimizerApp {
         );
         let tx = self.tx.clone();
         thread::spawn(move || {
-            if let Err(AuthError::Unauthorized) = send_telemetry(&token, &payload, true) {
+            match send_telemetry(&token, &payload, true) {
+                Ok(()) => {
+                    let _ = tx.send(BgEvent::TelemetrySent);
+                }
+                Err(AuthError::Unauthorized) => {
+                    let _ = tx.send(BgEvent::SessionRevoked(
+                        "Sesiunea ta Cartier RP a expirat sau a fost revocată. Conectează-te din nou pentru a continua.".into(),
+                    ));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn refresh_account_devices(&mut self) {
+        let Some(sess) = &self.session else {
+            self.account_devices.clear();
+            self.devices_error = None;
+            self.devices_loading = false;
+            return;
+        };
+        if self.devices_loading {
+            return;
+        }
+        self.devices_loading = true;
+        self.devices_error = None;
+        let token = sess.token.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || match fetch_account_devices(&token) {
+            Ok(devices) => {
+                let _ = tx.send(BgEvent::AccountDevicesLoaded(Ok(devices)));
+            }
+            Err(AuthError::Unauthorized) => {
                 let _ = tx.send(BgEvent::SessionRevoked(
                     "Sesiunea ta Cartier RP a expirat sau a fost revocată. Conectează-te din nou pentru a continua.".into(),
                 ));
+            }
+            Err(err) => {
+                let _ = tx.send(BgEvent::AccountDevicesLoaded(Err(err.to_string())));
             }
         });
     }
@@ -651,11 +723,29 @@ impl OptimizerApp {
                 BgEvent::SessionRevoked(msg) => {
                     clear_session(&self.paths.session_file);
                     self.session = None;
+                    self.account_devices.clear();
+                    self.devices_loading = false;
+                    self.devices_error = None;
                     self.cancel_pending_auth();
                     self.auto_setup_progress = None;
                     self.busy_label = None;
                     self.session_notice = Some(msg.clone());
                     self.push_status(msg);
+                }
+                BgEvent::TelemetrySent => {
+                    self.refresh_account_devices();
+                }
+                BgEvent::AccountDevicesLoaded(result) => {
+                    self.devices_loading = false;
+                    match result {
+                        Ok(devices) => {
+                            self.account_devices = devices;
+                            self.devices_error = None;
+                        }
+                        Err(err) => {
+                            self.devices_error = Some(err);
+                        }
+                    }
                 }
                 BgEvent::AuthStarted { generation, result } => {
                     if generation != self.auth_generation {
@@ -756,6 +846,7 @@ impl OptimizerApp {
                                 user.display_label()
                             ));
                             self.send_telemetry_if_consented();
+                            self.refresh_account_devices();
                         }
                         Ok(PollResult::Denied) => {
                             self.cancel_pending_auth();
@@ -1130,6 +1221,9 @@ impl OptimizerApp {
             });
         }
         clear_session(&self.paths.session_file);
+        self.account_devices.clear();
+        self.devices_loading = false;
+        self.devices_error = None;
         self.cancel_pending_auth();
         self.session_notice = None;
         self.push_status(
@@ -2338,7 +2432,7 @@ impl OptimizerApp {
     fn render_home_tab(&mut self, ui: &mut egui::Ui) {
         let readiness = self.readiness_state();
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(display_text("1. Acasă & Pași", 22.0).color(INK));
             ui.add_space(8.0);
             badge_pill(
@@ -2346,7 +2440,34 @@ impl OptimizerApp {
                 &format!("Stare PC: {}", readiness.label_ro()),
                 readiness.badge_tone(),
             );
+            badge_pill(ui, &self.sys_info.device_name, BadgeTone::Cyan);
+            if self.account_devices.len() > 1 {
+                badge_pill(
+                    ui,
+                    &format!("{} dispozitive pe cont", self.account_devices.len()),
+                    BadgeTone::Violet,
+                );
+                if pixel_button(ui, "Vezi dispozitivele", PixelBtnKind::Stone).clicked() {
+                    self.active_tab = NavTab::Settings;
+                }
+            }
         });
+        if let Some(notice) = self.hardware_change_notice.clone() {
+            ui.add_space(6.0);
+            egui::Frame::none()
+                .fill(Color32::from_rgb(18, 30, 48))
+                .stroke(Stroke::new(1.0_f32, CYAN))
+                .rounding(Rounding::ZERO)
+                .inner_margin(Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(notice).size(12.0).color(INK));
+                        if pixel_button(ui, "Am înțeles", PixelBtnKind::Stone).clicked() {
+                            self.hardware_change_notice = None;
+                        }
+                    });
+                });
+        }
         ui.add_space(8.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -4221,6 +4342,147 @@ impl OptimizerApp {
                     if self.consent_checkbox {
                         self.send_telemetry_if_consented();
                     }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Connected Devices card
+            tip_card(ui, false, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        display_text("Dispozitive conectate pe cont", 16.0).color(VIOLET_2),
+                    );
+                    let total_shown = self.account_devices.len().max(1);
+                    badge_pill(
+                        ui,
+                        &format!(
+                            "{} {}",
+                            total_shown,
+                            if total_shown == 1 {
+                                "dispozitiv"
+                            } else {
+                                "dispozitive"
+                            }
+                        ),
+                        if total_shown > 1 {
+                            BadgeTone::Cyan
+                        } else {
+                            BadgeTone::Muted
+                        },
+                    );
+                    if self.devices_loading {
+                        ui.spinner();
+                    } else if self.session.is_some()
+                        && pixel_button(ui, "Reîmprospătează lista", PixelBtnKind::Stone).clicked()
+                    {
+                        self.refresh_account_devices();
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Dispozitiv curent: {} | {} | {} | {} GB RAM",
+                        self.sys_info.device_name,
+                        self.sys_info.cpu_model,
+                        self.sys_info.gpu_model,
+                        self.sys_info.total_ram_mb / 1024
+                    ))
+                    .size(12.0)
+                    .color(INK_2),
+                );
+                if self.account_devices.len() > 1 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Au fost detectate mai multe dispozitive cu configurații separate pe același cont Cartier RP. Fiecare dispozitiv își păstrează propriile specificații și poate fi verificat separat în panoul Owner.",
+                        )
+                        .size(11.5)
+                        .color(CYAN),
+                    );
+                }
+                if let Some(err) = &self.devices_error {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("Lista dispozitivelor nu a putut fi actualizată: {}", err))
+                            .size(11.5)
+                            .color(WARNING),
+                    );
+                }
+                if !self.account_devices.is_empty() {
+                    ui.add_space(6.0);
+                    for dev in &self.account_devices {
+                        let is_here = is_local_device(dev, &self.sys_info.hwid);
+                        let diff_hw = has_different_hardware(dev, &self.sys_info);
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(18, 22, 34))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if is_here { SUCCESS } else { Color32::from_rgb(56, 68, 96) },
+                            ))
+                            .rounding(Rounding::ZERO)
+                            .inner_margin(Margin::same(8.0))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(if dev.device_name.trim().is_empty() {
+                                            "Dispozitiv necunoscut"
+                                        } else {
+                                            dev.device_name.as_str()
+                                        })
+                                        .strong()
+                                        .size(12.5)
+                                        .color(INK),
+                                    );
+                                    if is_here {
+                                        badge_pill(ui, "Acest dispozitiv", BadgeTone::Success);
+                                    } else {
+                                        badge_pill(ui, "Alt dispozitiv", BadgeTone::Cyan);
+                                    }
+                                    if diff_hw {
+                                        badge_pill(ui, "Hardware diferit", BadgeTone::Warning);
+                                    }
+                                    if dev.is_revoked {
+                                        badge_pill(ui, "Revocat", BadgeTone::Danger);
+                                    }
+                                });
+                                let cpu_txt = dev.cpu_model.as_deref().unwrap_or("-");
+                                let gpu_txt = dev.gpu_model.as_deref().unwrap_or("-");
+                                let ram_txt = dev
+                                    .ram_total_mb
+                                    .map(|m| format!("{} GB", m / 1024))
+                                    .unwrap_or_else(|| "-".into());
+                                let os_txt = dev.os_name.as_deref().unwrap_or("-");
+                                ui.label(
+                                    RichText::new(format!(
+                                        "CPU: {} | GPU: {} | RAM: {} | OS: {}",
+                                        cpu_txt, gpu_txt, ram_txt, os_txt
+                                    ))
+                                    .size(11.5)
+                                    .color(INK_2),
+                                );
+                                let seen_txt = dev.last_seen_at.as_deref().unwrap_or("-");
+                                let ver_txt = dev.app_version.as_deref().unwrap_or("-");
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Versiune: {} | Ultima activitate: {}",
+                                        ver_txt, seen_txt
+                                    ))
+                                    .size(11.0)
+                                    .color(INK_3),
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
+                } else {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Nu sunt raportate încă alte dispozitive pe cont (sau serverul nu a răspuns momentan).",
+                        )
+                        .size(11.5)
+                        .color(INK_3),
+                    );
                 }
             });
 

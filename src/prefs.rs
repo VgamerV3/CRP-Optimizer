@@ -24,6 +24,10 @@ pub struct UserPrefs {
     pub world_res_user_customized: bool,
     #[serde(default = "default_true")]
     pub include_gpu_drivers_in_auto: bool,
+    #[serde(default)]
+    pub last_known_hwid: Option<String>,
+    #[serde(default)]
+    pub last_hardware_signature: Option<String>,
 }
 
 impl Default for UserPrefs {
@@ -38,6 +42,8 @@ impl Default for UserPrefs {
             world_res_target_fps: None,
             world_res_user_customized: false,
             include_gpu_drivers_in_auto: true,
+            last_known_hwid: None,
+            last_hardware_signature: None,
         }
     }
 }
@@ -89,6 +95,8 @@ mod tests {
             world_res_target_fps: Some(45),
             world_res_user_customized: true,
             include_gpu_drivers_in_auto: false,
+            last_known_hwid: Some("abc123def456".into()),
+            last_hardware_signature: Some("sig987654".into()),
         };
         prefs.save(&file).unwrap();
 
@@ -106,13 +114,17 @@ mod tests {
         assert_eq!(loaded.gc_mode, Some(GcMode::G1Gc));
         assert!(loaded.world_res_user_customized);
         assert!(!loaded.include_gpu_drivers_in_auto);
+        assert_eq!(loaded.last_known_hwid.as_deref(), Some("abc123def456"));
+        assert_eq!(loaded.last_hardware_signature.as_deref(), Some("sig987654"));
 
-        // Partial JSON keeps include_gpu_drivers_in_auto defaulting to true
+        // Partial JSON keeps include_gpu_drivers_in_auto defaulting to true and HW fields as None
         fs::write(&file, r#"{"preset_tier": "UltraLow"}"#).unwrap();
         let partial = UserPrefs::load(&file);
         assert_eq!(partial.preset_tier, Some(PresetTier::UltraLow));
         assert!(partial.include_gpu_drivers_in_auto);
         assert!(!partial.world_res_user_customized);
+        assert_eq!(partial.last_known_hwid, None);
+        assert_eq!(partial.last_hardware_signature, None);
 
         // Corrupt JSON falls back cleanly to defaults
         fs::write(&file, "{broken json").unwrap();

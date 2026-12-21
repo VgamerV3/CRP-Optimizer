@@ -1,6 +1,6 @@
 [package]
 name = "crp-optimizer"
-version = "1.0.15"
+version = "1.0.16"
 edition = "2021"
 description = "Safe, reversible Windows 10/11 PC and Minecraft optimizer for Cartier RP"
 authors = ["Cartier RP <dev@cartier-rp.com>"]
@@ -45,6 +45,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

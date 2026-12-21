@@ -210,6 +210,10 @@ pub struct SystemInfo {
     pub has_touchscreen: bool,
     pub is_admin: bool,
     pub hwid: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub is_laptop: bool,
 }
 
 impl SystemInfo {
@@ -255,6 +259,9 @@ impl SystemInfo {
         let has_touchscreen = detect_touchscreen();
         let is_admin = detect_is_admin();
         let hwid = compute_hwid(&cpu_model);
+        let is_laptop = detect_is_laptop();
+        let host = System::host_name();
+        let device_name = build_device_name(host.as_deref(), is_laptop);
 
         Self {
             os_name,
@@ -273,7 +280,19 @@ impl SystemInfo {
             has_touchscreen,
             is_admin,
             hwid,
+            device_name,
+            is_laptop,
         }
+    }
+
+    pub fn hardware_signature(&self) -> String {
+        compute_hardware_signature(
+            &self.hwid,
+            &self.cpu_model,
+            &self.gpu_model,
+            self.total_ram_mb,
+            self.gpu_vram_mb,
+        )
     }
 
     pub fn cpu_topology_summary(&self) -> String {
@@ -291,6 +310,56 @@ impl SystemInfo {
             )
         }
     }
+}
+
+pub fn compute_hardware_signature(
+    hwid: &str,
+    cpu_model: &str,
+    gpu_model: &str,
+    total_ram_mb: u64,
+    gpu_vram_mb: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"crp-optimizer-hw-sig-v1|");
+    hasher.update(hwid.trim().as_bytes());
+    hasher.update(b"|");
+    hasher.update(cpu_model.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"|");
+    hasher.update(gpu_model.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"|");
+    hasher.update(total_ram_mb.to_string().as_bytes());
+    hasher.update(b"|");
+    hasher.update(gpu_vram_mb.to_string().as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn build_device_name(host: Option<&str>, is_laptop: bool) -> String {
+    let suffix = if is_laptop { " (Laptop)" } else { " (Desktop)" };
+    let cleaned_host: String = host
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let base = if cleaned_host.is_empty() {
+        if is_laptop {
+            "Laptop Windows".to_string()
+        } else {
+            "PC Windows".to_string()
+        }
+    } else {
+        cleaned_host
+    };
+    let lower = base.to_ascii_lowercase();
+    let full = if lower.ends_with("(laptop)") || lower.ends_with("(desktop)") {
+        base
+    } else {
+        let max_base = 80usize.saturating_sub(suffix.len());
+        let clipped: String = base.chars().take(max_base).collect();
+        format!("{}{}", clipped.trim_end(), suffix)
+    };
+    full.chars().take(80).collect()
 }
 
 pub fn hash_hwid_parts(machine_guid: &str, cpu_model: &str, board_or_disk: &str) -> String {
@@ -361,11 +430,69 @@ fn read_baseboard_fingerprint() -> Option<String> {
     let vendor: String = bios.get_value("BaseBoardManufacturer").unwrap_or_default();
     let product: String = bios.get_value("BaseBoardProduct").unwrap_or_default();
     let combined = format!("{}:{}", vendor.trim(), product.trim());
-    if combined == ":" {
+    if combined != ":" {
+        return Some(combined);
+    }
+    let sys_vendor: String = bios.get_value("SystemManufacturer").unwrap_or_default();
+    let sys_product: String = bios.get_value("SystemProductName").unwrap_or_default();
+    let sys_combined = format!("{}:{}", sys_vendor.trim(), sys_product.trim());
+    if sys_combined == ":" {
         None
     } else {
-        Some(combined)
+        Some(sys_combined)
     }
+}
+
+#[cfg(windows)]
+fn detect_system_product_name() -> Option<String> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let bios = hklm.open_subkey("HARDWARE\\DESCRIPTION\\System\\BIOS").ok()?;
+    let sys_product: String = bios.get_value("SystemProductName").unwrap_or_default();
+    let trimmed = sys_product.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+#[cfg(windows)]
+fn detect_is_laptop() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+
+    let mut status = SYSTEM_POWER_STATUS {
+        ACLineStatus: 0,
+        BatteryFlag: 255,
+        BatteryLifePercent: 255,
+        SystemStatusFlag: 0,
+        BatteryLifeTime: u32::MAX,
+        BatteryFullLifeTime: u32::MAX,
+    };
+    let ok = unsafe { GetSystemPowerStatus(&mut status) };
+    if ok != 0 && status.BatteryFlag != 255 {
+        // Bit 7 (128) means no system battery is present.
+        if (status.BatteryFlag & 128) == 0 {
+            return true;
+        }
+    }
+    if let Some(product) = detect_system_product_name() {
+        let lower = product.to_ascii_lowercase();
+        const LAPTOP_MARKERS: &[&str] = &[
+            "laptop", "notebook", "book", "thinkpad", "ideapad", "legion", "loq", "rog",
+            "tuf", "zenbook", "vivobook", "nitro", "predator", "pavilion", "victus", "omen",
+            "inspiron", "xps", "latitude", "katana", "stealth", "raider", "blade",
+        ];
+        return LAPTOP_MARKERS.iter().any(|m| lower.contains(m));
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn detect_is_laptop() -> bool {
+    false
 }
 
 #[cfg(not(windows))]
@@ -666,5 +793,33 @@ mod tests {
         assert!(is_virtual_display_adapter("Parsec Virtual Display Adapter"));
         assert!(!is_virtual_display_adapter("Intel(R) HD Graphics 4000"));
         assert!(!is_virtual_display_adapter("NVIDIA GeForce RTX 4060 Laptop GPU"));
+    }
+
+    #[test]
+    fn builds_clean_device_name_and_clamps_length() {
+        assert_eq!(build_device_name(Some("DESKTOP-MAIN"), false), "DESKTOP-MAIN (Desktop)");
+        assert_eq!(build_device_name(Some("LAPTOP-VLA"), true), "LAPTOP-VLA (Laptop)");
+        assert_eq!(build_device_name(Some("  "), true), "Laptop Windows (Laptop)");
+        assert_eq!(build_device_name(None, false), "PC Windows (Desktop)");
+        assert_eq!(build_device_name(Some("MYBOX (Laptop)"), true), "MYBOX (Laptop)");
+        assert_eq!(build_device_name(Some("BAD\nHOST\t01"), false), "BAD HOST 01 (Desktop)");
+        let long_host = "A".repeat(120);
+        let built = build_device_name(Some(&long_host), false);
+        assert!(built.len() <= 80);
+        assert!(built.ends_with(" (Desktop)"));
+    }
+
+    #[test]
+    fn hardware_signature_detects_component_changes() {
+        let base = compute_hardware_signature("hwid-1", "i5-12450HX", "RTX 4060", 16384, 8192);
+        let same = compute_hardware_signature("hwid-1", "I5-12450HX", "rtx 4060", 16384, 8192);
+        let new_gpu = compute_hardware_signature("hwid-1", "i5-12450HX", "RTX 4070", 16384, 12288);
+        let new_ram = compute_hardware_signature("hwid-1", "i5-12450HX", "RTX 4060", 32768, 8192);
+        let new_pc = compute_hardware_signature("hwid-2", "i5-12450HX", "RTX 4060", 16384, 8192);
+        assert_eq!(base, same);
+        assert_eq!(base.len(), 64);
+        assert_ne!(base, new_gpu);
+        assert_ne!(base, new_ram);
+        assert_ne!(base, new_pc);
     }
 }
