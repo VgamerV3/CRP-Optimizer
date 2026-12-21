@@ -234,6 +234,16 @@ pub fn merge_options_txt_with_resolution(
         }
     } else {
         updates.insert(
+            "ao",
+            if tier == PresetTier::LowEnd {
+                "false"
+            } else {
+                "true"
+            }
+            .into(),
+        );
+        updates.insert("glintStrength", "0.75".into());
+        updates.insert(
             "particles",
             if tier == PresetTier::LowEnd { "1" } else { "0" }.into(),
         );
@@ -253,6 +263,10 @@ pub fn merge_options_txt_with_resolution(
         );
         updates.insert("mipmapLevels", "2".into());
         updates.insert("maxFps", "260".into());
+        // If user switched upward from UltraLow's 1024x576 override, clear it back to native.
+        if existing.contains("fullscreenResolution:\"1024x576\"") {
+            updates.insert("fullscreenResolution", "\"\"".into());
+        }
     }
 
     let mut seen = BTreeMap::new();
@@ -476,10 +490,9 @@ pub fn parse_world_resolution_from_json(raw: &str) -> Option<WorldResolutionConf
 
     let mode = if let Some(s) = scale_val.as_str() {
         parse_world_resolution_scale(s)
-    } else if let Some(n) = scale_val.as_f64() {
-        parse_world_resolution_scale(&n.to_string())
     } else {
-        return None;
+        let n = scale_val.as_f64()?;
+        parse_world_resolution_scale(&n.to_string())
     };
 
     let target_fps = obj
@@ -671,13 +684,14 @@ pub fn build_dynamic_fps_json() -> String {
 }
 
 /// Builds `config/lithium.properties` disabling server-only mixins on multiplayer clients.
+/// All keys are verified against Lithium 0.26.6+mc26.3 (`lithium-mixin-config-default.properties`).
 pub fn build_lithium_properties() -> String {
     "mixin.ai=false\n\
      mixin.gen=false\n\
      mixin.block.hopper=false\n\
      mixin.block.redstone_wire=false\n\
      mixin.world.chunk_ticking=false\n\
-     mixin.world.mob_spawning=false\n"
+     mixin.collections.mob_spawning=false\n"
         .to_string()
 }
 
@@ -1097,6 +1111,11 @@ mod tests {
         assert_eq!(se["particle_settings"]["particles"], true);
         assert_eq!(se["particle_settings"]["rain_splash"], false);
         assert_eq!(se["extra_settings"]["prevent_shaders"], false);
+
+        let lith = build_lithium_properties();
+        assert!(lith.contains("mixin.ai=false"));
+        assert!(lith.contains("mixin.collections.mob_spawning=false"));
+        assert!(!lith.contains("mixin.world.mob_spawning"));
     }
 
     #[test]

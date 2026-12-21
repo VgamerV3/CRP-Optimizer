@@ -12,6 +12,8 @@ use crate::security::{
 
 pub const RELEASES_LATEST_URL: &str =
     "https://api.github.com/repos/VgamerV3/CRP-Optimizer/releases/latest";
+pub const RELEASES_FALLBACK_HTML_URL: &str =
+    "https://github.com/VgamerV3/CRP-Optimizer/releases/latest";
 pub const EXPECTED_INSTALLER_ASSET: &str = "CRP-Optimizer-Setup-windows-x64.exe";
 pub const EXPECTED_SUMS_ASSET: &str = "SHA256SUMS.txt";
 
@@ -58,8 +60,10 @@ pub fn parse_sha256sums_for(contents: &str, filename: &str) -> Option<String> {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
+        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let name = raw_name.trim_start_matches('*');
         if name.eq_ignore_ascii_case(filename)
             && hash.len() == 64
             && hash.chars().all(|c| c.is_ascii_hexdigit())
@@ -115,9 +119,15 @@ pub fn check_for_updates() -> Result<Option<UpdateInfo>, UpdateError> {
         return Err(UpdateError::Network);
     }
 
+    let safe_release_url = if is_allowed_https_url(&release.html_url, DOWNLOAD_ALLOWED_HOSTS) {
+        release.html_url
+    } else {
+        RELEASES_FALLBACK_HTML_URL.to_string()
+    };
+
     Ok(Some(UpdateInfo {
         latest_version: release.tag_name,
-        release_url: release.html_url,
+        release_url: safe_release_url,
         installer_download_url: installer_asset.browser_download_url.clone(),
         sums_download_url: sums_asset.browser_download_url.clone(),
         notes: release.body,
@@ -130,32 +140,58 @@ pub fn download_verify_and_stage_update(
     info: &UpdateInfo,
     paths: &AppPaths,
 ) -> Result<PathBuf, UpdateError> {
+    if !is_allowed_https_url(&info.sums_download_url, DOWNLOAD_ALLOWED_HOSTS)
+        || !is_allowed_https_url(&info.installer_download_url, DOWNLOAD_ALLOWED_HOSTS)
+    {
+        return Err(UpdateError::Network);
+    }
+
     let client =
         build_strict_client(DOWNLOAD_ALLOWED_HOSTS, 180).map_err(|_| UpdateError::Network)?;
 
-    let sums_text = client
+    let sums_resp = client
         .get(&info.sums_download_url)
         .send()
-        .map_err(|_| UpdateError::Network)?
-        .text()
         .map_err(|_| UpdateError::Network)?;
+    if !sums_resp.status().is_success() {
+        return Err(UpdateError::Network);
+    }
+    let sums_text = sums_resp.text().map_err(|_| UpdateError::Network)?;
 
     let expected_hash = parse_sha256sums_for(&sums_text, EXPECTED_INSTALLER_ASSET)
         .ok_or(UpdateError::ChecksumMismatch)?;
 
-    let installer_bytes = client
+    let installer_resp = client
         .get(&info.installer_download_url)
         .send()
-        .map_err(|_| UpdateError::Network)?
-        .bytes()
         .map_err(|_| UpdateError::Network)?;
+    if !installer_resp.status().is_success() {
+        return Err(UpdateError::Network);
+    }
+    let installer_bytes = installer_resp.bytes().map_err(|_| UpdateError::Network)?;
 
     verify_sha256_bytes(&installer_bytes, &expected_hash)
         .map_err(|_| UpdateError::ChecksumMismatch)?;
+    if installer_bytes.len() < 2 || &installer_bytes[..2] != b"MZ" {
+        return Err(UpdateError::ChecksumMismatch);
+    }
 
     fs::create_dir_all(&paths.cache_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
     let staged_installer = paths.cache_dir.join(EXPECTED_INSTALLER_ASSET);
-    fs::write(&staged_installer, &installer_bytes).map_err(|e| UpdateError::Io(e.to_string()))?;
+    let part_installer = paths
+        .cache_dir
+        .join(format!("{}.part", EXPECTED_INSTALLER_ASSET));
+    if let Err(e) = fs::write(&part_installer, &installer_bytes) {
+        let _ = fs::remove_file(&part_installer);
+        return Err(UpdateError::Io(e.to_string()));
+    }
+    if staged_installer.exists() {
+        let _ = fs::remove_file(&staged_installer);
+    }
+    if let Err(e) = fs::rename(&part_installer, &staged_installer) {
+        let _ = fs::remove_file(&part_installer);
+        return Err(UpdateError::Io(e.to_string()));
+    }
 
     Ok(staged_installer)
 }
@@ -163,6 +199,19 @@ pub fn download_verify_and_stage_update(
 #[cfg(windows)]
 pub fn launch_windows_installer(installer_path: &Path) -> Result<(), UpdateError> {
     use std::process::Command;
+
+    let meta = fs::symlink_metadata(installer_path).map_err(|e| UpdateError::Io(e.to_string()))?;
+    if !meta.file_type().is_file() {
+        return Err(UpdateError::Io("Calea installer-ului nu este un fisier valid.".into()));
+    }
+    let is_exe = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    if !is_exe {
+        return Err(UpdateError::Io("Fisierul de actualizare nu este un executabil .exe.".into()));
+    }
 
     Command::new(installer_path)
         .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
@@ -187,7 +236,7 @@ mod tests {
         let content = format!("{}  CRP-Optimizer-Setup-windows-x64.exe\n", hash);
         assert_eq!(
             parse_sha256sums_for(&content, EXPECTED_INSTALLER_ASSET),
-            Some(hash)
+            Some(hash.clone())
         );
         assert_eq!(
             parse_sha256sums_for("invalid line", EXPECTED_INSTALLER_ASSET),
@@ -199,6 +248,15 @@ mod tests {
                 EXPECTED_INSTALLER_ASSET
             ),
             None
+        );
+        // Single-token or comment lines before target must not abort parsing
+        let with_comment = format!(
+            "#checksums\nsingleword\n{}  *CRP-Optimizer-Setup-windows-x64.exe\n",
+            hash
+        );
+        assert_eq!(
+            parse_sha256sums_for(&with_comment, EXPECTED_INSTALLER_ASSET),
+            Some(hash)
         );
     }
 

@@ -22,6 +22,9 @@ pub const BLOCKED_MOD_SLUGS: &[&str] = &[
     "immediately-fast",
     "entityculling",
     "entity-culling",
+    "c2me",
+    "c2me-fabric",
+    "placeholder-api",
 ];
 
 #[derive(Debug, Error)]
@@ -91,84 +94,84 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
         CuratedMod {
             slug: "crppackoptimizer".into(),
             display_name: "CRP Pack Optimizer".into(),
-            version_label: "1.4.2".into(),
+            version_label: "1.4.3".into(),
             description_ro: "Mod oficial Cartier RP pentru încărcare rapidă a texturilor, optimizări GL 4.0 și randare adaptivă pe sisteme slabe.".into(),
-            filename: "crppackoptimizer-1.4.2.jar".into(),
-            download_url: "https://github.com/VgamerV3/crppackoptimizer/releases/download/v1.4.2/crppackoptimizer-1.4.2.jar".into(),
-            sha256: "1eaeb75dd2048a0f03bdee637914ee1fb616258df0596302275442babdfa063b".into(),
-            sha512: "ca50bd975083225490ad65fbca3dd8301100d0da5f1a37e450ee46a04ecf38452d2f9e895f2e83f1d2ec118ec81bf32e47d35a64dce7f65d91b91b6151702bdc".into(),
+            filename: "crppackoptimizer-1.4.3.jar".into(),
+            download_url: "https://github.com/VgamerV3/crppackoptimizer/releases/download/v1.4.3/crppackoptimizer-1.4.3.jar".into(),
+            sha256: "c612bc0877e27caea1645775d0f5b55c8d5460008c1adc1aedb0f5fd4fc617a8".into(),
+            sha512: "833eb721e4994c8332a3a38d669ee114ed3dc3e9047b40be0f2ae9e35aaddef2e604529f0362f1242ca98a2c547ce6dfe5c8e54f359d62c9952dc22c60f120e5".into(),
             optional_low_ram: false,
             enabled: true,
         },
         CuratedMod {
             slug: "fastboot26".into(),
             display_name: "FastBoot26".into(),
-            version_label: "1.0.1".into(),
+            version_label: "1.0.2".into(),
             description_ro: "Accelerare pornire Minecraft 26.3 și inițializare rapidă DataFixerUpper pe toate sistemele.".into(),
-            filename: "fastboot26-1.0.1.jar".into(),
-            download_url: "https://github.com/VgamerV3/fastboot26/releases/download/v1.0.1/fastboot26-1.0.1.jar".into(),
-            sha256: "fc0fd375c2fba6b077579ab913610c993b121b4bffa4e94fa8179d08af85e63c".into(),
-            sha512: "07d5058be8243620821dc2430617039a3d126086a1558271405546e0d5bca2c737fde1c532e7a6af661cd653b29ad1fd56739c04ec36c988a751e3b581db8385".into(),
+            filename: "fastboot26-1.0.2.jar".into(),
+            download_url: "https://github.com/VgamerV3/fastboot26/releases/download/v1.0.2/fastboot26-1.0.2.jar".into(),
+            sha256: "96a16e8a2442b9baff441893507c1c5a91891cea35046335d4f1031c5694634b".into(),
+            sha512: "1f317c25b99c3c32b80b98a825f061dd8cf77011244c8765ad6c231c83ca1f021b69ec48a2187adad880346b0811f2cfe58db18243058d762c9b75c1390a9ead".into(),
             optional_low_ram: false,
             enabled: true,
         },
         CuratedMod {
             slug: "fabric-api".into(),
             display_name: "Fabric API".into(),
-            version_label: "0.168.0+26.3".into(),
+            version_label: "0.170.0+26.3".into(),
             description_ro: "Librăria de bază necesară pentru toate modurile Fabric 26.3.".into(),
-            filename: "fabric-api-0.168.0+26.3.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/P7dR8mSH/versions/MkVuWdxf/fabric-api-0.168.0%2B26.3.jar".into(),
-            sha256: "74a96cedd1bf0a16a7e93912dfba4efda6f53e65954fe77b3d3b922a41b7f94f".into(),
-            sha512: "5637dc2caeb6b1c397340f8066b4ec3db442ba1b1a4801a10a8f76e9466b2fd7bae0da856fd7cc38d1f32d0b40d530e3e5b18395e4eb26f9f54c86089e771e21".into(),
+            filename: "fabric-api-0.170.0+26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/P7dR8mSH/versions/uim1dISX/fabric-api-0.170.0%2B26.3.jar".into(),
+            sha256: "b09d2387498d66f1abaf68a88ad7d26e9f59d2a3eb75e6f7c4cd25b4972ce63b".into(),
+            sha512: "a6788f663f7ab3744611952a1515d61373beb09d8db2f2646003c0260773da8300f6081eb8b67d485a2a7472b42093b85fb8fade63c4cd0284e24c755c49e854".into(),
             optional_low_ram: false,
             enabled: true,
         },
         CuratedMod {
             slug: "sodium".into(),
             display_name: "Sodium".into(),
-            version_label: "mc26.3-0.9.4-beta.2".into(),
+            version_label: "mc26.3-0.9.4-fabric".into(),
             description_ro: "Motor de randare modern pentru creșteri majore de FPS și frame-time stabil.".into(),
-            filename: "sodium-fabric-0.9.4-beta.2+mc26.3.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/AANobbMI/versions/B2hHu7Uv/sodium-fabric-0.9.4-beta.2%2Bmc26.3.jar".into(),
-            sha256: "aaf60d3a2fd05afd3d5bf1f69c8d9b5e75d0728453a8063ac28a91bb66fbe2c7".into(),
-            sha512: "cddda6106e8bffe38497b8da399d21f5d698e339a4485bc80147ccd94db74eb711106ee82e2483947d3343c835597f20d58088433fffc98acc15ce6b6beb3ad7".into(),
+            filename: "sodium-fabric-0.9.4+mc26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/AANobbMI/versions/WpLMZKBh/sodium-fabric-0.9.4%2Bmc26.3.jar".into(),
+            sha256: "eaabe835d00c45d27fecdaeb41f4a1d8b2152882619f8732b0f4a8c79667462f".into(),
+            sha512: "d606baea4b347afd1b210e0d27a465946e0ca0a78af61dd25b620c54637e68bdb5bd2075ad9d58b14f859e7ed837babffd746ee3b51fe4e02c00aa09650d0c3b".into(),
             optional_low_ram: false,
             enabled: true,
         },
         CuratedMod {
             slug: "sodium-extra".into(),
             display_name: "Sodium Extra".into(),
-            version_label: "mc26.3-0.9.7-beta.2".into(),
+            version_label: "mc26.3-0.9.7+fabric".into(),
             description_ro: "Opțiuni grafice suplimentare pentru control fin asupra particulelor și animațiilor.".into(),
-            filename: "sodium-extra-fabric-0.9.7-beta.2+mc26.3.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/PtjYWJkn/versions/9bFF8JOV/sodium-extra-fabric-0.9.7-beta.2%2Bmc26.3.jar".into(),
-            sha256: "339c179ba9b95132f3e7ccbb09d0cb4547b6fcb4bdcf62753b970778b593f764".into(),
-            sha512: "4e30a617603c9ca321f1913d7658890ab6096fd034777be2a4c7ab5c26fc9c4b2f6a7601dbc283b05a88f6484a694fd88a11c0360c220410bbb625a0034ec053".into(),
+            filename: "sodium-extra-fabric-0.9.7+mc26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/PtjYWJkn/versions/x7dhlTg5/sodium-extra-fabric-0.9.7%2Bmc26.3.jar".into(),
+            sha256: "c36a08cc9a5b1cab3c0063236e422491c4948ecfd70694eebc504a456dc49488".into(),
+            sha512: "2cd810b93308e3bf9e52276131315d2a887c1c7bf4767581c58e37863171794e67a48d4eb097b21a310ecd93ab544b32ecda1ac5438b0fc1c33ffa2a40fbb0fc".into(),
             optional_low_ram: false,
             enabled: true,
         },
         CuratedMod {
             slug: "reeses-sodium-options".into(),
             display_name: "Reese's Sodium Options".into(),
-            version_label: "mc26.3-2.2.7-beta.2".into(),
+            version_label: "mc26.3-2.2.9+fabric".into(),
             description_ro: "Interfață video mai curată și rapidă pentru setările Sodium (debifat pe Ultra-Low <= 4.5 GB RAM).".into(),
-            filename: "reeses-sodium-options-fabric-2.2.7-beta.2+mc26.3.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/Bh37bMuy/versions/TQxm7PK0/reeses-sodium-options-fabric-2.2.7-beta.2%2Bmc26.3.jar".into(),
-            sha256: "56ede6cda4e1ae4099c604916db619e9e45e355f867c2661a828aee3af26627f".into(),
-            sha512: "b64a56ce6411be4290ce3ddee7cb8a898f1ab4003ce78b329239d39d0e38ce118b006875b4af0f158d95d26d64692ff1fa9be0ad4e009ed167334efb8644b8a7".into(),
+            filename: "reeses-sodium-options-fabric-2.2.9+mc26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/Bh37bMuy/versions/4J9doNaF/reeses-sodium-options-fabric-2.2.9%2Bmc26.3.jar".into(),
+            sha256: "cd4fee8282aedcd0b290913515df91e66abfe44b522719bc04bded1a4e5d7158".into(),
+            sha512: "06b52e1227c9ba98c99675aa499a74e327017283a5dbac2a45fe3c38b603dac24aa3593902181c5fd86f26c4c83733db740a7b616d13bcfb40ba7226366d60c6".into(),
             optional_low_ram: true,
             enabled: true,
         },
         CuratedMod {
             slug: "lithium".into(),
             display_name: "Lithium".into(),
-            version_label: "mc26.3-0.26.5".into(),
+            version_label: "mc26.3-0.26.6-fabric".into(),
             description_ro: "Optimizează logica internă, fizica și chunk-urile fără a schimba comportamentul jocului.".into(),
-            filename: "lithium-fabric-0.26.5+mc26.3.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/gvQqBUqZ/versions/rdd6X1L9/lithium-fabric-0.26.5%2Bmc26.3.jar".into(),
-            sha256: "167966ffe889a89c6d6a80fdf81db3d2ef515b201c5135e74c182a0b1feffe4d".into(),
-            sha512: "291b058673d634dca6cc64c1342923e75dfe9764e51ce82b778563f80627cf750510c2834cfa0480cfbb7d5b5b409627c27cc3113963955138caedb2e305d80f".into(),
+            filename: "lithium-fabric-0.26.6+mc26.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/gvQqBUqZ/versions/W9og9eYF/lithium-fabric-0.26.6%2Bmc26.3.jar".into(),
+            sha256: "1105ac94bed633f32e5d79de00139dd2425dca322ba6da74550aceaa889695af".into(),
+            sha512: "4c607a6088867b424d3b1ada329dc073090c617f85ca4eb8311bf415e57a499d4c0b02d6fbe3a54cadbe57b36cca6e16871371982dc4316bf37075fa95558403".into(),
             optional_low_ram: false,
             enabled: true,
         },
@@ -187,12 +190,12 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
         CuratedMod {
             slug: "modernfix-mvus".into(),
             display_name: "ModernFix-mVUS".into(),
-            version_label: "5.27.21-build.1".into(),
+            version_label: "5.27.21-build.2".into(),
             description_ro: "Îmbunătățește timpul de pornire și managementul memoriei (versiune verificată 26.3).".into(),
-            filename: "modernfix-5.27.21-build.1.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/TjSm1wrD/versions/ZZxMH54x/modernfix-5.27.21-build.1.jar".into(),
-            sha256: "b9c2f7d7a7dfa48c37fc2178b37d8bd91e749b4d8b0339ffbf70d0ffe6d448b6".into(),
-            sha512: "fc1c157eebaf269b887083b8054d61f765cebfd04a7ef562b37364789024eb3f7d232a0f627802b9022bc987e92cc7a4e5f6e73f77483bcc63be59ecba72b2b7".into(),
+            filename: "modernfix-5.27.21-build.2.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/TjSm1wrD/versions/SNAb2xVu/modernfix-5.27.21-build.2.jar".into(),
+            sha256: "9b87dbcbed2a0daae939b82613648c2fc498b7fb73ac88534057bcb29cee2486".into(),
+            sha512: "d2d2513014bf923e659424e79dceda83c34d1a5e0e113c19d6e40e614a0e62ea390b81c30d849d4fa56c892f85aa630674cf2f9ac4754193ce4d10c5e53bcc95".into(),
             optional_low_ram: false,
             enabled: true,
         },
@@ -211,12 +214,12 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
         CuratedMod {
             slug: "badoptimizations".into(),
             display_name: "BadOptimizations".into(),
-            version_label: "3.0.1".into(),
+            version_label: "3.0.2".into(),
             description_ro: "Micro-optimizări sigure pe CPU pentru HUD, particule și iluminare.".into(),
-            filename: "BadOptimizations-3.0.1-26.1-4.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/g96Z4WVZ/versions/J0NMnnFn/BadOptimizations-3.0.1-26.1-4.jar".into(),
-            sha256: "6dd8ef00b63328f73865a507c90cc99eb4c0963b372e57f9830739981b08abf5".into(),
-            sha512: "e3a467a36337421a54a94c6eee8fcde6a833ee25610861501bcf82742c82d5d1750b08d06d4b95152076e18adf1064cbad187be7c7928b761c0b8805a8cd6a86".into(),
+            filename: "BadOptimizations-3.0.2-26.1-4.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/g96Z4WVZ/versions/Yvs8Kmgr/BadOptimizations-3.0.2-26.1-4.jar".into(),
+            sha256: "ffa2f5e68a189edd301a5f924b3f66d683a79bf590af06ba51ffb079f57ddf64".into(),
+            sha512: "717e0f5c2ff2cad37a796c08e3907e47ffb0ee936570bab5999a8b24e12c44323d00281c6070c0f363ebcdebd71627549fe80cf148e803669c78626409a30dc0".into(),
             optional_low_ram: false,
             enabled: true,
         },
@@ -319,24 +322,24 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
         CuratedMod {
             slug: "cloth-config".into(),
             display_name: "Cloth Config API".into(),
-            version_label: "26.3.161+fabric".into(),
+            version_label: "26.3.172+fabric".into(),
             description_ro: "Dependință necesară pentru More Culling și meniurile de configurare ale modurilor.".into(),
-            filename: "cloth-config-fabric-26.3.161.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/9s6osm5g/versions/x10ElkQ0/cloth-config-fabric-26.3.161.jar".into(),
-            sha256: "fcc63f434593d996c601402e019476014ed9e7562acefd27f764ead740aef4a4".into(),
-            sha512: "6c258fd152cc37d54d08e39a28bcf1e0bf663079f5c49dcd38d4065d9ec74b902de0c65f2bcea0525ed35e4a25da76b0f4c5e88255799e3abca3426d838f86d5".into(),
+            filename: "cloth-config-fabric-26.3.172.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/9s6osm5g/versions/vlfDgGDj/cloth-config-fabric-26.3.172.jar".into(),
+            sha256: "2e992b7e2311c4c652b64798924f24e021b4207314bc80e3e7a6ee99a0143529".into(),
+            sha512: "cc6b872837c1c9080a506293cc14dfc9144fa6bc1d0c28ad4cd8ecc88449e71353f30276f7b76078cf06f29cb4b63027c0062955f2ecefc80302f694aad421fc".into(),
             optional_low_ram: false,
             enabled: true,
         },
         CuratedMod {
             slug: "modmenu".into(),
             display_name: "Mod Menu".into(),
-            version_label: "21.0.2".into(),
+            version_label: "21.0.3".into(),
             description_ro: "Adaugă meniul de vizualizare și configurare a modurilor instalate (debifat pe Ultra-Low <= 4.5 GB RAM).".into(),
-            filename: "modmenu-21.0.2.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/mOgUt4GM/versions/Gu63yAGP/modmenu-21.0.2.jar".into(),
-            sha256: "2c2d1f85f74658f550bf8940ff6625ae529a9dd9a780a2dde1149dc3832d16ef".into(),
-            sha512: "981670d772d33c463f817d7c93b2197ff3aad482a891795c12ce1d58f9415df436844f6ac8ebad48c15ec450e52c35964dd303aef8bcd53ff773104e0760688d".into(),
+            filename: "modmenu-21.0.3.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/mOgUt4GM/versions/l3vdx2pJ/modmenu-21.0.3.jar".into(),
+            sha256: "159ed0af8af08a012d01c2308ce4de4db084afdb19a585c2f0c704d29bce2b60".into(),
+            sha512: "571e6426c5b1c1ef948a7d98d42a57c24db115ac95ee9da9cab6a48cd153687fd51d248565ab501b6b042a6fbb436ee362b647a1adac887313f0c36492b6005b".into(),
             optional_low_ram: true,
             enabled: true,
         },
@@ -631,7 +634,10 @@ fn list_jar_filenames(mods_dir: &Path) -> Vec<String> {
     let mut jars = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -743,8 +749,9 @@ pub fn inspect_instance_mod_sync(mc_dir: &Path, desired_mods: &[CuratedMod]) -> 
 }
 
 /// Synchronizes `<mc_dir>/mods/` with the desired curated mod list:
+/// - Downloads and strictly SHA-256 + SHA-512 verifies missing or updated jars atomically FIRST,
+///   so transient network errors never delete a user's existing working mod jar.
 /// - Removes obsolete, superseded, removed-from-catalog, and blocked managed jars (leaving custom user jars intact).
-/// - Downloads and strictly SHA-256 + SHA-512 verifies missing or updated jars.
 /// - Writes `.crp-managed-mods.json` to track installed managed files across optimizer updates.
 pub fn sync_curated_mods(
     mc_dir: &Path,
@@ -757,21 +764,10 @@ pub fn sync_curated_mods(
     let update_names: HashSet<String> = prev_status.to_update.iter().cloned().collect();
 
     let mut report = ModSyncReport::default();
-    for obsolete_name in &prev_status.to_remove {
-        let path = mods_dir.join(obsolete_name);
-        if path.is_file() {
-            match fs::remove_file(&path) {
-                Ok(()) => report.removed.push(obsolete_name.clone()),
-                Err(e) => report
-                    .errors
-                    .push(format!("Nu s-a putut șterge {}: {}", obsolete_name, e)),
-            }
-        }
-    }
-
     let client =
         build_strict_client(DOWNLOAD_ALLOWED_HOSTS, 60).map_err(|_| ModInstallError::Network)?;
     let mut managed_entries: Vec<ManagedModEntry> = Vec::new();
+    let mut failed_slugs: HashSet<String> = HashSet::new();
 
     for m in mods {
         if !m.enabled {
@@ -787,6 +783,7 @@ pub fn sync_curated_mods(
             report
                 .errors
                 .push(format!("{}: URL neautorizat.", m.display_name));
+            failed_slugs.insert(m.slug.to_ascii_lowercase());
             continue;
         }
 
@@ -794,6 +791,7 @@ pub fn sync_curated_mods(
             Ok(n) => n,
             Err(e) => {
                 report.errors.push(format!("{}: {}", m.display_name, e));
+                failed_slugs.insert(m.slug.to_ascii_lowercase());
                 continue;
             }
         };
@@ -828,16 +826,27 @@ pub fn sync_curated_mods(
                             "{}: verificarea SHA-256/SHA-512 a eșuat.",
                             m.display_name
                         ));
+                        failed_slugs.insert(m.slug.to_ascii_lowercase());
                         continue;
                     }
                     if bytes.len() < 4 || &bytes[..4] != b"PK\x03\x04" {
                         report
                             .errors
                             .push(format!("{}: fișier .jar invalid.", m.display_name));
+                        failed_slugs.insert(m.slug.to_ascii_lowercase());
                         continue;
                     }
-                    if let Err(e) = fs::write(&target_path, &bytes) {
+                    let tmp_path = mods_dir.join(format!("{}.tmp", safe_name));
+                    let write_res = fs::write(&tmp_path, &bytes).and_then(|()| {
+                        if target_path.exists() {
+                            let _ = fs::remove_file(&target_path);
+                        }
+                        fs::rename(&tmp_path, &target_path)
+                    });
+                    if let Err(e) = write_res {
+                        let _ = fs::remove_file(&tmp_path);
                         report.errors.push(format!("{}: {}", m.display_name, e));
+                        failed_slugs.insert(m.slug.to_ascii_lowercase());
                     } else {
                         remove_superseded_managed_jars(&mods_dir, &m.slug, &safe_name);
                         let label = format!("{} ({})", m.display_name, safe_name);
@@ -853,13 +862,45 @@ pub fn sync_curated_mods(
                         });
                     }
                 }
-                Err(_) => report
-                    .errors
-                    .push(format!("{}: eroare la descărcare.", m.display_name)),
+                Err(_) => {
+                    report
+                        .errors
+                        .push(format!("{}: eroare la descărcare.", m.display_name));
+                    failed_slugs.insert(m.slug.to_ascii_lowercase());
+                }
             },
-            _ => report
-                .errors
-                .push(format!("{}: serverul nu a răspuns.", m.display_name)),
+            _ => {
+                report
+                    .errors
+                    .push(format!("{}: serverul nu a răspuns.", m.display_name));
+                failed_slugs.insert(m.slug.to_ascii_lowercase());
+            }
+        }
+    }
+
+    // Remove retired, disabled, and blocked managed jars after downloads finish,
+    // preserving the old version of any enabled mod whose replacement failed to download.
+    for obsolete_name in &prev_status.to_remove {
+        let lower = obsolete_name.to_ascii_lowercase();
+        let belongs_to_failed = failed_slugs.iter().any(|slug| {
+            managed_prefixes_for_slug(slug)
+                .iter()
+                .any(|p| lower.starts_with(p))
+        });
+        if belongs_to_failed {
+            continue;
+        }
+        let path = mods_dir.join(obsolete_name);
+        let is_regular_file = fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        if is_regular_file {
+            match fs::remove_file(&path) {
+                Ok(()) => report.removed.push(obsolete_name.clone()),
+                Err(e) => report
+                    .errors
+                    .push(format!("Nu s-a putut șterge {}: {}", obsolete_name, e)),
+            }
         }
     }
 
@@ -898,7 +939,10 @@ fn remove_superseded_managed_jars(mods_dir: &Path, slug: &str, keep_filename: &s
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -915,11 +959,19 @@ fn remove_superseded_managed_jars(mods_dir: &Path, slug: &str, keep_filename: &s
 }
 
 fn sanitize_jar_filename(raw: &str) -> Result<String, ModInstallError> {
+    if raw.is_empty()
+        || raw.contains("..")
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control())
+    {
+        return Err(ModInstallError::Io("Nume de fișier .jar nesigur.".into()));
+    }
     let name = Path::new(raw)
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| ModInstallError::Io("Nume de fișier .jar invalid.".into()))?;
-    if !name.ends_with(".jar") || name.contains("..") || name.contains('/') || name.contains('\\') {
+    if name != raw || !name.to_ascii_lowercase().ends_with(".jar") {
         return Err(ModInstallError::Io("Nume de fișier .jar nesigur.".into()));
     }
     Ok(name.to_string())
@@ -936,18 +988,18 @@ mod tests {
         assert!(mods.iter().all(|m| m.slug != "c2me-fabric"));
         assert!(mods.iter().all(|m| m.slug != "placeholder-api"));
         let crp = mods.iter().find(|m| m.slug == "crppackoptimizer").unwrap();
-        assert_eq!(crp.version_label, "1.4.2");
-        assert_eq!(crp.filename, "crppackoptimizer-1.4.2.jar");
+        assert_eq!(crp.version_label, "1.4.3");
+        assert_eq!(crp.filename, "crppackoptimizer-1.4.3.jar");
         assert_eq!(
             crp.sha256,
-            "1eaeb75dd2048a0f03bdee637914ee1fb616258df0596302275442babdfa063b"
+            "c612bc0877e27caea1645775d0f5b55c8d5460008c1adc1aedb0f5fd4fc617a8"
         );
         let fb = mods.iter().find(|m| m.slug == "fastboot26").unwrap();
-        assert_eq!(fb.version_label, "1.0.1");
-        assert_eq!(fb.filename, "fastboot26-1.0.1.jar");
+        assert_eq!(fb.version_label, "1.0.2");
+        assert_eq!(fb.filename, "fastboot26-1.0.2.jar");
         assert_eq!(
             fb.sha256,
-            "fc0fd375c2fba6b077579ab913610c993b121b4bffa4e94fa8179d08af85e63c"
+            "96a16e8a2442b9baff441893507c1c5a91891cea35046335d4f1031c5694634b"
         );
         assert!(mods.iter().any(|m| m.slug == "ixeris"));
         assert!(mods.iter().any(|m| m.slug == "rsls"));
@@ -1013,9 +1065,9 @@ mod tests {
     fn remove_superseded_managed_jars_keeps_current_and_unrelated_mods() {
         let dir = tempfile::tempdir().unwrap();
         let old_crp = dir.path().join("crppackoptimizer-1.4.0.jar");
-        let new_crp = dir.path().join("crppackoptimizer-1.4.2.jar");
+        let new_crp = dir.path().join("crppackoptimizer-1.4.3.jar");
         let old_fb = dir.path().join("fastboot26-1.0.0.jar");
-        let new_fb = dir.path().join("fastboot26-1.0.1.jar");
+        let new_fb = dir.path().join("fastboot26-1.0.2.jar");
         let other = dir.path().join("sodium-fabric.jar");
         fs::write(&old_crp, b"old").unwrap();
         fs::write(&new_crp, b"new").unwrap();
@@ -1023,8 +1075,8 @@ mod tests {
         fs::write(&new_fb, b"new_fb").unwrap();
         fs::write(&other, b"other").unwrap();
 
-        remove_superseded_managed_jars(dir.path(), "crppackoptimizer", "crppackoptimizer-1.4.2.jar");
-        remove_superseded_managed_jars(dir.path(), "fastboot26", "fastboot26-1.0.1.jar");
+        remove_superseded_managed_jars(dir.path(), "crppackoptimizer", "crppackoptimizer-1.4.3.jar");
+        remove_superseded_managed_jars(dir.path(), "fastboot26", "fastboot26-1.0.2.jar");
         assert!(!old_crp.exists());
         assert!(new_crp.exists());
         assert!(!old_fb.exists());
@@ -1034,8 +1086,10 @@ mod tests {
 
     #[test]
     fn sanitize_jar_filename_rejects_non_jar() {
-        assert!(sanitize_jar_filename("sodium-fabric-0.9.4-beta.2+mc26.3.jar").is_ok());
+        assert!(sanitize_jar_filename("sodium-fabric-0.9.4+mc26.3.jar").is_ok());
         assert!(sanitize_jar_filename("not_a_jar.exe").is_err());
+        assert!(sanitize_jar_filename("../escape.jar").is_err());
+        assert!(sanitize_jar_filename("dir/nested.jar").is_err());
     }
 
     #[test]
@@ -1088,11 +1142,11 @@ mod tests {
         let mods_dir = dir.path().join("mods");
         let manifest = ManagedModsManifest {
             schema_version: 1,
-            optimizer_version: "1.0.10".into(),
+            optimizer_version: "1.0.11".into(),
             managed_files: vec![ManagedModEntry {
                 slug: "fastboot26".into(),
-                filename: "fastboot26-1.0.1.jar".into(),
-                sha256: "fc0fd375c2fba6b077579ab913610c993b121b4bffa4e94fa8179d08af85e63c".into(),
+                filename: "fastboot26-1.0.2.jar".into(),
+                sha256: "96a16e8a2442b9baff441893507c1c5a91891cea35046335d4f1031c5694634b".into(),
             }],
         };
         manifest.save(&mods_dir).unwrap();

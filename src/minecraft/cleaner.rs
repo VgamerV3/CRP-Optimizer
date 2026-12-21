@@ -14,7 +14,28 @@ pub const PROTECTED_MC_ENTRIES: &[&str] = &[
     "resourcepacks",
     "shaderpacks",
     "launcher_profiles.json",
+    "launcher_accounts.json",
+    "launcher_msa_credentials.bin",
+    "tlauncherprofiles.json",
+    "accounts.json",
+    "usercache.json",
 ];
+
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CleanCategory {
@@ -105,23 +126,28 @@ pub fn is_safe_to_delete(mc_dir: &Path, target: &Path) -> bool {
 /// Scans `mc_dir` and returns exact candidate files and total reclaimable bytes without deleting anything.
 pub fn scan_cleanable(mc_dir: &Path) -> CleanPreview {
     let mut preview = CleanPreview::default();
-    if !mc_dir.exists() {
+    if !mc_dir.exists() || is_symlink_or_reparse(mc_dir) {
         return preview;
     }
 
-    // 1. Old logs
+    // 1. Old logs (never follow symlinks or NTFS junctions)
     let logs_dir = mc_dir.join("logs");
-    if let Ok(entries) = fs::read_dir(&logs_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && is_safe_to_delete(mc_dir, &p) {
-                let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                preview.total_bytes += bytes;
-                preview.candidates.push(CleanCandidate {
-                    path: p,
-                    bytes,
-                    category: CleanCategory::OldLogs,
-                });
+    if logs_dir.exists() && !is_symlink_or_reparse(&logs_dir) {
+        if let Ok(entries) = fs::read_dir(&logs_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if is_symlink_or_reparse(&p) {
+                    continue;
+                }
+                if p.is_file() && is_safe_to_delete(mc_dir, &p) {
+                    let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    preview.total_bytes += bytes;
+                    preview.candidates.push(CleanCandidate {
+                        path: p,
+                        bytes,
+                        category: CleanCategory::OldLogs,
+                    });
+                }
             }
         }
     }
@@ -134,13 +160,16 @@ pub fn scan_cleanable(mc_dir: &Path) -> CleanPreview {
         &mut preview,
     );
 
-    // 3. Fabric remappedJars cache
-    collect_files_recursive(
-        mc_dir,
-        &mc_dir.join(".fabric").join("remappedJars"),
-        CleanCategory::FabricRemapCache,
-        &mut preview,
-    );
+    // 3. Fabric remappedJars cache (verify .fabric itself is not a junction/symlink)
+    let fabric_dir = mc_dir.join(".fabric");
+    if fabric_dir.exists() && !is_symlink_or_reparse(&fabric_dir) {
+        collect_files_recursive(
+            mc_dir,
+            &fabric_dir.join("remappedJars"),
+            CleanCategory::FabricRemapCache,
+            &mut preview,
+        );
+    }
 
     // 4. Launcher web caches
     for cache_name in ["webcache", "webcache2"] {
@@ -161,12 +190,15 @@ fn collect_files_recursive(
     category: CleanCategory,
     preview: &mut CleanPreview,
 ) {
+    if !dir.exists() || is_symlink_or_reparse(dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_symlink() {
+        if is_symlink_or_reparse(&p) {
             continue;
         }
         if p.is_dir() {
@@ -190,18 +222,35 @@ pub struct CleanResult {
     pub skipped_locked: usize,
 }
 
-/// Deletes only files in `preview` belonging to `selected_categories` that pass `is_safe_to_delete`.
+/// Deletes only files in `preview` belonging to `selected_categories` that pass `is_safe_to_delete`
+/// and canonicalized containment checks (blocking symlink/junction escapes).
 pub fn execute_clean(
     mc_dir: &Path,
     preview: &CleanPreview,
     selected_categories: &[CleanCategory],
 ) -> CleanResult {
     let mut res = CleanResult::default();
+    if is_symlink_or_reparse(mc_dir) {
+        return res;
+    }
+    let Ok(canon_mc) = fs::canonicalize(mc_dir) else {
+        return res;
+    };
+
     for item in &preview.candidates {
         if !selected_categories.contains(&item.category) {
             continue;
         }
-        if !is_safe_to_delete(mc_dir, &item.path) {
+        if !is_safe_to_delete(mc_dir, &item.path) || is_symlink_or_reparse(&item.path) {
+            continue;
+        }
+        let parent_inside = item
+            .path
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .map(|cp| cp.starts_with(&canon_mc))
+            .unwrap_or(false);
+        if !parent_inside {
             continue;
         }
         match fs::remove_file(&item.path) {
@@ -300,5 +349,25 @@ mod tests {
         assert!(mc.join("options.txt").exists());
         assert!(mc.join("config/sodium-options.json").exists());
         assert!(mc.join("logs/latest.log").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleaner_refuses_symlinks_inside_logs_and_crash_reports() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("important.log");
+        fs::write(&secret, b"keep-me").unwrap();
+
+        let mc = dir.path();
+        fs::create_dir_all(mc.join("logs")).unwrap();
+        symlink(&secret, mc.join("logs/escape.log")).unwrap();
+        symlink(outside.path(), mc.join("crash-reports")).unwrap();
+
+        let preview = scan_cleanable(mc);
+        assert!(preview.candidates.is_empty());
+        assert!(secret.exists());
     }
 }

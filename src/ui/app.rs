@@ -39,6 +39,9 @@ use crate::minecraft::presets::{
 };
 use crate::paths::AppPaths;
 use crate::prefs::UserPrefs;
+use crate::security::{
+    is_allowed_https_url, CARTIER_ALLOWED_HOSTS, DOWNLOAD_ALLOWED_HOSTS, DRIVER_ALLOWED_HOSTS,
+};
 use crate::system::drivers::{
     check_all_gpu_drivers, consume_driver_batch_result, download_driver_package,
     driver_result_file, is_intel_sodium_incompatible, manual_portal_for_vendor,
@@ -3044,7 +3047,9 @@ impl OptimizerApp {
             self.trigger_driver_install(ui.ctx(), adapter_name, pkg);
         }
         if let Some(url) = open_url {
-            let _ = open::that(url);
+            if is_allowed_https_url(&url, DRIVER_ALLOWED_HOSTS) {
+                let _ = open::that(url);
+            }
         }
     }
 
@@ -4267,6 +4272,7 @@ impl OptimizerApp {
                         }
                         if pixel_button(ui, "Deschide pagina Release", PixelBtnKind::Stone)
                             .clicked()
+                            && is_allowed_https_url(&upd.release_url, DOWNLOAD_ALLOWED_HOSTS)
                         {
                             let _ = open::that(&upd.release_url);
                         }
@@ -4472,7 +4478,9 @@ impl eframe::App for OptimizerApp {
                             self.trigger_device_login(ctx);
                         }
                         LoginGateAction::ReopenBrowser(url) => {
-                            let _ = open::that(&url);
+                            if is_allowed_https_url(&url, CARTIER_ALLOWED_HOSTS) {
+                                let _ = open::that(&url);
+                            }
                         }
                         LoginGateAction::CancelPending => {
                             self.cancel_pending_auth();
@@ -4489,7 +4497,9 @@ impl eframe::App for OptimizerApp {
                             self.trigger_poll_now(true, ctx);
                         }
                         LoginGateAction::OpenReleaseUrl(url) => {
-                            let _ = open::that(&url);
+                            if is_allowed_https_url(&url, DOWNLOAD_ALLOWED_HOSTS) {
+                                let _ = open::that(&url);
+                            }
                         }
                     }
                 });

@@ -72,10 +72,25 @@ impl AppPaths {
     }
 
     pub fn backup_file_slot(&self, tag: &str, original: &Path) -> PathBuf {
-        let file_name = original
+        let raw_name = original
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("file.bak");
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let clean_name = if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+            "file.bak".to_string()
+        } else {
+            safe_name.replace("..", "_")
+        };
         let safe_tag: String = tag
             .chars()
             .map(|c| {
@@ -87,6 +102,6 @@ impl AppPaths {
             })
             .collect();
         self.backup_files_dir
-            .join(format!("{}_{}", safe_tag, file_name))
+            .join(format!("{}_{}", safe_tag, clean_name))
     }
 }

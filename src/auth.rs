@@ -39,13 +39,25 @@ pub enum AuthError {
     Storage,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceAuthStart {
     pub poll_token: String,
     pub code: String,
     pub authorize_url: String,
     pub expires_at: Option<String>,
     pub interval: u64,
+}
+
+impl std::fmt::Debug for DeviceAuthStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceAuthStart")
+            .field("poll_token", &"[REDACTED]")
+            .field("code", &self.code)
+            .field("authorize_url", &self.authorize_url)
+            .field("expires_at", &self.expires_at)
+            .field("interval", &self.interval)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,13 +127,25 @@ struct PollWireResponse {
     consent_accepted_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredSession {
     pub token: String,
     pub user: AuthUser,
     pub consent_accepted: bool,
     pub consent_accepted_at: Option<DateTime<Utc>>,
     pub logged_in_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for StoredSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredSession")
+            .field("token", &"[REDACTED]")
+            .field("user", &self.user)
+            .field("consent_accepted", &self.consent_accepted)
+            .field("consent_accepted_at", &self.consent_accepted_at)
+            .field("logged_in_at", &self.logged_in_at)
+            .finish()
+    }
 }
 
 /// Exact camelCase telemetry payload matching `POST https://web.cartier-rp.com/api/optimizer/telemetry`.
@@ -417,8 +441,12 @@ pub fn save_session(path: &Path, session: &StoredSession) -> Result<(), AuthErro
     }
     let plaintext = serde_json::to_vec(session).map_err(|_| AuthError::Storage)?;
     let protected = protect_bytes(&plaintext)?;
-    fs::write(path, protected).map_err(|_| AuthError::Storage)?;
-    restrict_file_permissions(path);
+    let tmp = path.with_extension("dat.tmp");
+    write_restricted_file(&tmp, &protected)?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(AuthError::Storage);
+    }
     Ok(())
 }
 
@@ -531,13 +559,25 @@ fn unprotect_bytes(data: &[u8]) -> Result<Vec<u8>, AuthError> {
 }
 
 #[cfg(unix)]
-fn restrict_file_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| AuthError::Storage)?;
+    file.write_all(bytes).map_err(|_| AuthError::Storage)?;
+    file.sync_all().map_err(|_| AuthError::Storage)?;
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn restrict_file_permissions(_path: &Path) {}
+fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
+    fs::write(path, bytes).map_err(|_| AuthError::Storage)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopbackOutcome {
@@ -828,6 +868,9 @@ fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str,
          Connection: close\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
          \r\n\
          {body}",
         body.len()
@@ -919,6 +962,10 @@ mod tests {
         };
 
         save_session(&path, &session).unwrap();
+        let debug_str = format!("{:?}", session);
+        assert!(!debug_str.contains("tok_test_example_12345"));
+        assert!(debug_str.contains("[REDACTED]"));
+
         let loaded = load_session(&path).unwrap().unwrap();
         assert_eq!(loaded.token, session.token);
         assert_eq!(loaded.user, session.user);

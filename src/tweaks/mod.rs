@@ -50,7 +50,7 @@ pub fn revert_tweak(
     tweak_id: &str,
     backup_state: &mut BackupState,
 ) -> Result<String, TweakOpError> {
-    let Some(snapshot) = backup_state.take_tweak_snapshot(tweak_id) else {
+    let Some(snapshot) = backup_state.tweaks.get(tweak_id).cloned() else {
         return Ok("Optimizarea nu era aplicata.".into());
     };
 
@@ -58,6 +58,7 @@ pub fn revert_tweak(
         restore_entry(entry)?;
     }
 
+    backup_state.take_tweak_snapshot(tweak_id);
     let label = find_tweak(tweak_id)
         .map(|t| t.name_ro)
         .unwrap_or(tweak_id);

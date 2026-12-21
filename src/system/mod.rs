@@ -418,11 +418,17 @@ fn detect_hybrid_cpu_layout(logical_cores: usize) -> HybridCpuLayout {
 
     let mut entries = Vec::new();
     let mut offset = 0usize;
-    while offset + std::mem::size_of::<u32>() <= returned_len as usize {
-        let ptr = unsafe { buffer.as_ptr().add(offset) as *const SYSTEM_CPU_SET_INFORMATION };
-        let info = unsafe { &*ptr };
+    let total_len = returned_len as usize;
+    let struct_size = std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>();
+    while offset.saturating_add(struct_size) <= total_len {
+        let info = unsafe {
+            let ptr = buffer.as_ptr().add(offset) as *const SYSTEM_CPU_SET_INFORMATION;
+            std::ptr::read_unaligned(ptr)
+        };
         let entry_size = info.Size as usize;
-        if entry_size == 0 || offset + entry_size > returned_len as usize {
+        if entry_size < std::mem::size_of::<u32>()
+            || offset.checked_add(entry_size).map_or(true, |end| end > total_len)
+        {
             break;
         }
         // CpuSetInformation == 0

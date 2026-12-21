@@ -6,6 +6,7 @@ use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 pub const APP_USER_AGENT: &str = concat!("CRP-Optimizer/", env!("CARGO_PKG_VERSION"));
@@ -54,11 +55,11 @@ pub enum SecurityError {
     Io(#[from] std::io::Error),
 }
 
-pub fn is_allowed_https_url(raw_url: &str, allowed_hosts: &[&str]) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+fn is_allowed_https_parsed_url(parsed: &reqwest::Url, allowed_hosts: &[&str]) -> bool {
+    if parsed.scheme() != "https" || parsed.cannot_be_a_base() {
         return false;
-    };
-    if parsed.scheme() != "https" {
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -69,20 +70,19 @@ pub fn is_allowed_https_url(raw_url: &str, allowed_hosts: &[&str]) -> bool {
         .any(|allowed| host.eq_ignore_ascii_case(allowed))
 }
 
+pub fn is_allowed_https_url(raw_url: &str, allowed_hosts: &[&str]) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+        return false;
+    };
+    is_allowed_https_parsed_url(&parsed, allowed_hosts)
+}
+
 pub fn build_strict_client(allowed_hosts: &'static [&'static str], timeout_secs: u64) -> Result<Client, SecurityError> {
     let policy = Policy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("Prea multe redirectionari.");
         }
-        let url = attempt.url();
-        if url.scheme() != "https" {
-            return attempt.error("Redirectionare nesecurizata blocata.");
-        }
-        let host_ok = url
-            .host_str()
-            .map(|h| allowed_hosts.iter().any(|a| h.eq_ignore_ascii_case(a)))
-            .unwrap_or(false);
-        if !host_ok {
+        if !is_allowed_https_parsed_url(attempt.url(), allowed_hosts) {
             return attempt.error("Redirectionare catre o gazda neautorizata blocata.");
         }
         attempt.follow()
@@ -102,15 +102,7 @@ pub fn build_driver_client(timeout_secs: u64, browser_ua: bool) -> Result<Client
         if attempt.previous().len() >= 6 {
             return attempt.error("Prea multe redirectionari.");
         }
-        let url = attempt.url();
-        if url.scheme() != "https" {
-            return attempt.error("Redirectionare nesecurizata blocata.");
-        }
-        let host_ok = url
-            .host_str()
-            .map(|h| DRIVER_ALLOWED_HOSTS.iter().any(|a| h.eq_ignore_ascii_case(a)))
-            .unwrap_or(false);
-        if !host_ok {
+        if !is_allowed_https_parsed_url(attempt.url(), DRIVER_ALLOWED_HOSTS) {
             return attempt.error("Redirectionare catre o gazda neautorizata blocata.");
         }
         attempt.follow()
@@ -163,9 +155,20 @@ pub fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+fn constant_time_hex_eq(actual_lower: &str, expected_hex: &str, expected_len: usize) -> bool {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != expected_len || actual_lower.len() != expected_len {
+        return false;
+    }
+    if !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    actual_lower.as_bytes().ct_eq(expected.as_bytes()).into()
+}
+
 pub fn verify_sha256_bytes(data: &[u8], expected_hex: &str) -> Result<(), SecurityError> {
     let actual = sha256_bytes(data);
-    if actual.eq_ignore_ascii_case(expected_hex.trim()) {
+    if constant_time_hex_eq(&actual, expected_hex, 64) {
         Ok(())
     } else {
         Err(SecurityError::ChecksumMismatch)
@@ -174,7 +177,7 @@ pub fn verify_sha256_bytes(data: &[u8], expected_hex: &str) -> Result<(), Securi
 
 pub fn verify_sha512_bytes(data: &[u8], expected_hex: &str) -> Result<(), SecurityError> {
     let actual = sha512_bytes(data);
-    if actual.eq_ignore_ascii_case(expected_hex.trim()) {
+    if constant_time_hex_eq(&actual, expected_hex, 128) {
         Ok(())
     } else {
         Err(SecurityError::ChecksumMismatch)
@@ -183,7 +186,7 @@ pub fn verify_sha512_bytes(data: &[u8], expected_hex: &str) -> Result<(), Securi
 
 pub fn verify_sha1_bytes(data: &[u8], expected_hex: &str) -> Result<(), SecurityError> {
     let actual = sha1_bytes(data);
-    if actual.eq_ignore_ascii_case(expected_hex.trim()) {
+    if constant_time_hex_eq(&actual, expected_hex, 40) {
         Ok(())
     } else {
         Err(SecurityError::ChecksumMismatch)
@@ -210,6 +213,14 @@ mod tests {
         ));
         assert!(!is_allowed_https_url(
             "javascript:alert(1)",
+            CARTIER_ALLOWED_HOSTS
+        ));
+        assert!(!is_allowed_https_url(
+            "https://evil@web.cartier-rp.com/api/optimizer/auth/start",
+            CARTIER_ALLOWED_HOSTS
+        ));
+        assert!(!is_allowed_https_url(
+            "https://web.cartier-rp.com:8443/api/optimizer/auth/start",
             CARTIER_ALLOWED_HOSTS
         ));
     }

@@ -319,39 +319,35 @@ pub fn restore_command_backup(backup: &CommandBackup) -> Result<(), TweakOpError
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         } else if backup.kind == "defender_exclusion_path" {
-            let escaped = escape_ps_single_quoted(&backup.target);
-            let script = format!(
-                "Remove-MpPreference -ExclusionPath '{}' -ErrorAction SilentlyContinue",
-                escaped
-            );
-            let _ = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    &script,
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            if is_safe_defender_target(&backup.target) {
+                let _ = Command::new("powershell.exe")
+                    .env("CRP_MP_TARGET", &backup.target)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        "Remove-MpPreference -ExclusionPath $env:CRP_MP_TARGET -ErrorAction SilentlyContinue",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
         } else if backup.kind == "defender_exclusion_process" {
-            let escaped = escape_ps_single_quoted(&backup.target);
-            let script = format!(
-                "Remove-MpPreference -ExclusionProcess '{}' -ErrorAction SilentlyContinue",
-                escaped
-            );
-            let _ = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    &script,
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            if is_safe_defender_target(&backup.target) {
+                let _ = Command::new("powershell.exe")
+                    .env("CRP_MP_TARGET", &backup.target)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        "Remove-MpPreference -ExclusionProcess $env:CRP_MP_TARGET -ErrorAction SilentlyContinue",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
         } else if backup.kind == "defender_scan_cpu_load" {
             if let Ok(val) = backup.original_value.trim().parse::<u32>() {
                 if (5..=100).contains(&val) {
@@ -940,19 +936,18 @@ pub fn stop_onedrive_process_only() {
 
 /// Stops a validated Windows service via `sc stop` (best-effort, ignores already-stopped).
 pub fn stop_service_best_effort(service_name: &str) {
-    if !is_safe_service_name(service_name) {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
+    if is_safe_service_name(service_name) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::process::Command;
 
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("sc.exe")
-            .args(["stop", service_name])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = Command::new("sc.exe")
+                .args(["stop", service_name])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
     }
 }
 
@@ -987,9 +982,11 @@ pub fn c_drive_free_gb() -> u64 {
     }
 }
 
-#[cfg(windows)]
-fn escape_ps_single_quoted(input: &str) -> String {
-    input.replace('\'', "''")
+pub fn is_safe_defender_target(input: &str) -> bool {
+    let trimmed = input.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 320
+        && !trimmed.chars().any(|c| c.is_control())
 }
 
 /// Adds reversible Windows Defender exclusions for `.minecraft`, Temurin 25 directory,
@@ -1003,6 +1000,15 @@ pub fn apply_defender_minecraft_exclusions(
     let temurin_str = temurin_dir.to_string_lossy().to_string();
     let javaw_str = javaw_path.to_string_lossy().to_string();
 
+    if !is_safe_defender_target(&mc_str)
+        || !is_safe_defender_target(&temurin_str)
+        || !is_safe_defender_target(&javaw_str)
+    {
+        return Err(TweakOpError::Failed(
+            "Cale invalida pentru excluderea Windows Defender.".into(),
+        ));
+    }
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1012,16 +1018,15 @@ pub fn apply_defender_minecraft_exclusions(
         let mut backups = Vec::new();
 
         for path_str in [&mc_str, &temurin_str] {
-            let escaped = escape_ps_single_quoted(path_str);
-            let script = format!("Add-MpPreference -ExclusionPath '{}'", escaped);
             let out = Command::new("powershell.exe")
+                .env("CRP_MP_TARGET", path_str)
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
                     "-ExecutionPolicy",
                     "Bypass",
                     "-Command",
-                    &script,
+                    "Add-MpPreference -ExclusionPath $env:CRP_MP_TARGET",
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
@@ -1035,16 +1040,15 @@ pub fn apply_defender_minecraft_exclusions(
             }
         }
 
-        let javaw_escaped = escape_ps_single_quoted(&javaw_str);
-        let proc_script = format!("Add-MpPreference -ExclusionProcess '{}'", javaw_escaped);
         if let Ok(out) = Command::new("powershell.exe")
+            .env("CRP_MP_TARGET", &javaw_str)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
-                &proc_script,
+                "Add-MpPreference -ExclusionProcess $env:CRP_MP_TARGET",
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -1361,5 +1365,13 @@ Stare coalescență segmente primire  : activat\n";
                 param
             );
         }
+    }
+
+    #[test]
+    fn defender_target_validator_rejects_empty_and_control_chars() {
+        assert!(is_safe_defender_target("C:\\Users\\Alex\\.minecraft"));
+        assert!(!is_safe_defender_target(""));
+        assert!(!is_safe_defender_target("C:\\Users\\Alex\n; calc.exe"));
+        assert!(!is_safe_defender_target("C:\\Users\\Alex\0bad"));
     }
 }

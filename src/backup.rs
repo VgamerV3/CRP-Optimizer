@@ -190,9 +190,9 @@ impl BackupState {
         Ok(())
     }
 
-    /// Restores a previously backed-up file and removes its backup record.
+    /// Restores a previously backed-up file and removes its backup record only after success.
     pub fn restore_file(&mut self, key: &str) -> Result<bool, BackupError> {
-        let Some(record) = self.file_backups.remove(key) else {
+        let Some(record) = self.file_backups.get(key).cloned() else {
             return Ok(false);
         };
         let orig = PathBuf::from(&record.original_path);
@@ -206,8 +206,9 @@ impl BackupState {
                 let _ = fs::remove_file(&bak);
             }
         } else if orig.exists() {
-            let _ = fs::remove_file(&orig);
+            fs::remove_file(&orig)?;
         }
+        self.file_backups.remove(key);
         Ok(true)
     }
 }

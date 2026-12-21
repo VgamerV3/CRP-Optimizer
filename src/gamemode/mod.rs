@@ -155,6 +155,7 @@ pub struct GameModeReport {
     pub summary_ro: String,
 }
 
+#[derive(Default)]
 pub struct GameModeController {
     pub active: bool,
     pub previous_power_guid: Option<String>,
@@ -163,20 +164,6 @@ pub struct GameModeController {
     pub timer_boosted: bool,
     pub wsearch_paused: bool,
     pub intel_gfx_boosted: bool,
-}
-
-impl Default for GameModeController {
-    fn default() -> Self {
-        Self {
-            active: false,
-            previous_power_guid: None,
-            pinned_mc_pids: Vec::new(),
-            ecore_pids: Vec::new(),
-            timer_boosted: false,
-            wsearch_paused: false,
-            intel_gfx_boosted: false,
-        }
-    }
 }
 
 impl Drop for GameModeController {
@@ -336,12 +323,18 @@ impl GameModeController {
         if sys_info.hybrid_cpu.is_hybrid && !sys_info.hybrid_cpu.e_core_cpu_set_ids.is_empty() {
             for pid in &bg_pids {
                 assign_process_cpu_sets(*pid, &sys_info.hybrid_cpu.e_core_cpu_set_ids);
+                if !self.ecore_pids.contains(pid) {
+                    self.ecore_pids.push(*pid);
+                }
             }
-            self.ecore_pids = bg_pids.clone();
             report.ecore_background_pids = bg_pids;
         }
 
-        self.pinned_mc_pids = mc_pids.clone();
+        for pid in &mc_pids {
+            if !self.pinned_mc_pids.contains(pid) {
+                self.pinned_mc_pids.push(*pid);
+            }
+        }
         report.pinned_mc_pids = mc_pids;
         self.active = true;
         report.active = true;
@@ -518,6 +511,24 @@ fn set_power_plan_guid(guid: &str) -> bool {
     extract_guid(guid).is_some()
 }
 
+/// Finds an existing Ultimate Performance scheme GUID from `powercfg /list` output
+/// so repeated Game Mode activations reuse it instead of duplicating schemes endlessly.
+pub fn find_existing_ultimate_perf_guid(powercfg_list: &str) -> Option<String> {
+    for line in powercfg_list.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("ultimate performance")
+            || lower.contains("performanta suprema")
+            || lower.contains("performanță supremă")
+            || lower.contains(ULTIMATE_PERF_GUID)
+        {
+            if let Some(guid) = extract_guid(line) {
+                return Some(guid);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 fn switch_to_performance_power_plan() -> bool {
     use std::os::windows::process::CommandExt;
@@ -526,6 +537,20 @@ fn switch_to_performance_power_plan() -> bool {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if set_power_plan_guid(ULTIMATE_PERF_GUID) {
         return true;
+    }
+    if let Ok(list_out) = Command::new("powercfg.exe")
+        .arg("/list")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if list_out.status.success() {
+            let text = String::from_utf8_lossy(&list_out.stdout);
+            if let Some(existing_guid) = find_existing_ultimate_perf_guid(&text) {
+                if set_power_plan_guid(&existing_guid) {
+                    return true;
+                }
+            }
+        }
     }
     if let Ok(out) = Command::new("powercfg.exe")
         .args(["/duplicatescheme", ULTIMATE_PERF_GUID])
@@ -1000,5 +1025,22 @@ mod tests {
             Some("381b4222-f694-41f0-9685-ff5bb260df2e")
         );
         assert_eq!(extract_guid("not a guid"), None);
+    }
+
+    #[test]
+    fn reuses_existing_ultimate_perf_guid_from_powercfg_list() {
+        let list = "\
+Existing Power Schemes (* Active)\n\
+-----------------------------------\n\
+Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced) *\n\
+Power Scheme GUID: a1b2c3d4-1111-2222-3333-444455556666  (Ultimate Performance)\n";
+        assert_eq!(
+            find_existing_ultimate_perf_guid(list).as_deref(),
+            Some("a1b2c3d4-1111-2222-3333-444455556666")
+        );
+        assert_eq!(
+            find_existing_ultimate_perf_guid("Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced) *"),
+            None
+        );
     }
 }

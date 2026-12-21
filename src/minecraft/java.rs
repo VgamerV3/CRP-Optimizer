@@ -57,7 +57,8 @@ pub fn compute_recommended_ram_mb(total_system_ram_mb: u64) -> u64 {
 }
 
 /// Builds safe, tuned Java 25 JVM arguments for Minecraft Fabric 26.3,
-/// adapting heap sizing, pre-touching, and JIT compiler threads to host RAM and CPU cores.
+/// adapting heap sizing, pre-touching, GC pause targets, and JIT compiler threads
+/// to host RAM (`4 GB`, `6 GB`, `8 GB`, `12-16 GB`, `24+ GB`) and CPU cores.
 pub fn build_jvm_args_for_system(
     ram_mb: u64,
     gc_mode: GcMode,
@@ -72,9 +73,10 @@ pub fn build_jvm_args_for_system(
             (xmx * 3 / 4).max(512)
         };
         return format!(
-            "-Xms256M -Xmx{}M -XX:SoftMaxHeapSize={}M -XX:+UseG1GC -XX:+UseCompactObjectHeaders \
-             -XX:+UseStringDeduplication -XX:G1HeapRegionSize=4M -XX:MaxGCPauseMillis=75 \
-             -XX:InitiatingHeapOccupancyPercent=35 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 \
+            "-Dfile.encoding=UTF-8 -Xms256M -Xmx{}M -XX:SoftMaxHeapSize={}M -XX:+UseG1GC \
+             -XX:+UseCompactObjectHeaders -XX:+UseStringDeduplication -XX:G1HeapRegionSize=4M \
+             -XX:MaxGCPauseMillis=75 -XX:InitiatingHeapOccupancyPercent=35 \
+             -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 \
              -XX:G1PeriodicGCInterval=30000 -XX:+G1PeriodicGCInvokesConcurrent \
              -XX:+ExplicitGCInvokesConcurrent -XX:CICompilerCount=2 -XX:ReservedCodeCacheSize=96M \
              -XX:CompileThresholdScaling=1.5 -Xss512k -XX:MaxDirectMemorySize=256M \
@@ -92,9 +94,10 @@ pub fn build_jvm_args_for_system(
             (xmx * 3 / 4).max(768)
         };
         return format!(
-            "-Xms384M -Xmx{}M -XX:SoftMaxHeapSize={}M -XX:+UseG1GC -XX:+UseCompactObjectHeaders \
-             -XX:+UseStringDeduplication -XX:G1HeapRegionSize=4M -XX:MaxGCPauseMillis=75 \
-             -XX:InitiatingHeapOccupancyPercent=35 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 \
+            "-Dfile.encoding=UTF-8 -Xms384M -Xmx{}M -XX:SoftMaxHeapSize={}M -XX:+UseG1GC \
+             -XX:+UseCompactObjectHeaders -XX:+UseStringDeduplication -XX:G1HeapRegionSize=4M \
+             -XX:MaxGCPauseMillis=75 -XX:InitiatingHeapOccupancyPercent=35 \
+             -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 \
              -XX:G1PeriodicGCInterval=30000 -XX:+G1PeriodicGCInvokesConcurrent \
              -XX:+ExplicitGCInvokesConcurrent -XX:CICompilerCount=2 -XX:ReservedCodeCacheSize=96M \
              -XX:CompileThresholdScaling=1.5 -Xss512k -XX:MaxDirectMemorySize=256M \
@@ -104,28 +107,57 @@ pub fn build_jvm_args_for_system(
         );
     }
 
-    let clamped = ram_mb.clamp(2048, 12288);
-    let xms = (clamped / 2).max(1024);
     let ci_flag = if logical_cores <= 4 {
         " -XX:CICompilerCount=2"
     } else {
         ""
     };
 
+    // 8 GB laptops/desktops: avoid AlwaysPreTouch paging spikes while keeping low GC pauses.
+    if total_ram_mb <= 10_240 {
+        let clamped = ram_mb.clamp(1536, 4096);
+        let xms = (clamped / 4).clamp(512, 1024);
+        return match gc_mode {
+            GcMode::G1Gc => format!(
+                "-Dfile.encoding=UTF-8 -Xms{}M -Xmx{}M -XX:+UseG1GC -XX:+UseCompactObjectHeaders \
+                 -XX:+UseStringDeduplication -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=75 \
+                 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC \
+                 -XX:G1NewSizePercent=25 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M \
+                 -XX:G1ReservePercent=15 -XX:G1HeapWastePercent=5 -XX:G1MixedGCCountTarget=4 \
+                 -XX:InitiatingHeapOccupancyPercent=20 -XX:G1MixedGCLiveThresholdPercent=90 \
+                 -XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 \
+                 -XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1{}",
+                xms, clamped, ci_flag
+            ),
+            GcMode::GenerationalZgc => format!(
+                "-Dfile.encoding=UTF-8 -Xms{}M -Xmx{}M -XX:+UseZGC -XX:+UseCompactObjectHeaders \
+                 -XX:+DisableExplicitGC -XX:+ZUncommit -XX:ZUncommitDelay=30 \
+                 -XX:+PerfDisableSharedMem{}",
+                xms, clamped, ci_flag
+            ),
+        };
+    }
+
+    // 12-16 GB and 24+ GB systems: full real-time pause targets and pre-touched heap pages.
+    let clamped = ram_mb.clamp(2048, 12288);
+    let xms = (clamped / 2).max(1024);
+    let region_mb = if clamped >= 10_240 { 16 } else { 8 };
+
     match gc_mode {
         GcMode::G1Gc => format!(
-            "-Xmx{}M -Xms{}M -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:+ParallelRefProcEnabled \
-             -XX:MaxGCPauseMillis=200 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC \
-             -XX:+AlwaysPreTouch -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 \
-             -XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5 \
-             -XX:G1MixedGCCountTarget=4 -XX:InitiatingHeapOccupancyPercent=15 \
-             -XX:G1MixedGCLiveThresholdPercent=90 -XX:G1RSetUpdatingPauseTimePercent=5 \
-             -XX:SurvivorRatio=32 -XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1{}",
-            clamped, xms, ci_flag
+            "-Dfile.encoding=UTF-8 -Xmx{}M -Xms{}M -XX:+UseG1GC -XX:+UseCompactObjectHeaders \
+             -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=50 -XX:+UnlockExperimentalVMOptions \
+             -XX:+DisableExplicitGC -XX:+AlwaysPreTouch -XX:G1NewSizePercent=30 \
+             -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize={}M -XX:G1ReservePercent=20 \
+             -XX:G1HeapWastePercent=5 -XX:G1MixedGCCountTarget=4 \
+             -XX:InitiatingHeapOccupancyPercent=15 -XX:G1MixedGCLiveThresholdPercent=90 \
+             -XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 \
+             -XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1{}",
+            clamped, xms, region_mb, ci_flag
         ),
         GcMode::GenerationalZgc => format!(
-            "-Xmx{}M -Xms{}M -XX:+UseZGC -XX:+UseCompactObjectHeaders \
-             -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:+AlwaysPreTouch \
+            "-Dfile.encoding=UTF-8 -Xmx{}M -Xms{}M -XX:+UseZGC -XX:+UseCompactObjectHeaders \
+             -XX:+DisableExplicitGC -XX:+AlwaysPreTouch -XX:+ZUncommit -XX:ZUncommitDelay=30 \
              -XX:+PerfDisableSharedMem{}",
             clamped, xms, ci_flag
         ),
@@ -222,38 +254,111 @@ pub fn download_and_install_temurin_25(paths: &AppPaths) -> Result<(PathBuf, Str
         .map_err(|_| JavaError::ChecksumFailed)?;
 
     let target_dir = paths.temurin_25_dir();
-    if target_dir.exists() {
-        fs::remove_dir_all(&target_dir).map_err(|e| JavaError::Io(e.to_string()))?;
+    let staging_dir = paths.java_dir.join("temurin-25.staging");
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
     }
-    fs::create_dir_all(&target_dir).map_err(|e| JavaError::Io(e.to_string()))?;
+    fs::create_dir_all(&staging_dir).map_err(|e| JavaError::Io(e.to_string()))?;
 
-    extract_zip_safely(&bytes, &target_dir)?;
+    if let Err(e) = extract_zip_safely(&bytes, &staging_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(e);
+    }
+
+    // Verify extracted runtime actually contains bin/javaw.exe before replacing any existing install
+    let staging_has_javaw = find_javaw_in_dir(&staging_dir).is_some();
+    if !staging_has_javaw {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(JavaError::NotFound);
+    }
+
+    if target_dir.exists() {
+        if let Err(e) = fs::remove_dir_all(&target_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(JavaError::Io(e.to_string()));
+        }
+    }
+    if let Err(e) = fs::rename(&staging_dir, &target_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(JavaError::Io(e.to_string()));
+    }
 
     let javaw = find_installed_temurin_25(paths).ok_or(JavaError::NotFound)?;
     Ok((javaw, asset.release_name))
 }
 
+fn find_javaw_in_dir(base: &Path) -> Option<PathBuf> {
+    let direct = base.join("bin").join("javaw.exe");
+    if direct.exists() {
+        return Some(direct);
+    }
+    if let Ok(entries) = fs::read_dir(base) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("bin").join("javaw.exe");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn extract_zip_safely(zip_bytes: &[u8], dest: &Path) -> Result<(), JavaError> {
+    const MAX_ZIP_ENTRIES: usize = 25_000;
+    const MAX_EXTRACTED_BYTES: u64 = 1_536 * 1024 * 1024; // 1.5 GiB zip-bomb ceiling
+
     let reader = io::Cursor::new(zip_bytes);
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| JavaError::Io(e.to_string()))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(JavaError::Io(
+            "Arhiva Java 25 contine prea multe fisiere.".into(),
+        ));
+    }
+
+    let canon_dest = fs::canonicalize(dest).map_err(|e| JavaError::Io(e.to_string()))?;
+    let mut total_written: u64 = 0;
 
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| JavaError::Io(e.to_string()))?;
+        // Reject symbolic link entries inside archives
+        if let Some(mode) = entry.unix_mode() {
+            if (mode & 0o170000) == 0o120000 {
+                continue;
+            }
+        }
         let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
+            return Err(JavaError::Io(
+                "Arhiva Java 25 contine o cale nesigura (zip-slip blocat).".into(),
+            ));
         };
-        let out_path = dest.join(rel_path);
+        let out_path = canon_dest.join(rel_path);
         if entry.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| JavaError::Io(e.to_string()))?;
         } else {
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| JavaError::Io(e.to_string()))?;
+                let canon_parent =
+                    fs::canonicalize(parent).map_err(|e| JavaError::Io(e.to_string()))?;
+                if !canon_parent.starts_with(&canon_dest) {
+                    return Err(JavaError::Io(
+                        "Extragere in afara directorului tinta blocata.".into(),
+                    ));
+                }
             }
+            let remaining = MAX_EXTRACTED_BYTES.saturating_sub(total_written);
+            let mut limited = io::Read::take(&mut entry, remaining.saturating_add(1));
             let mut outfile =
                 fs::File::create(&out_path).map_err(|e| JavaError::Io(e.to_string()))?;
-            io::copy(&mut entry, &mut outfile).map_err(|e| JavaError::Io(e.to_string()))?;
+            let written =
+                io::copy(&mut limited, &mut outfile).map_err(|e| JavaError::Io(e.to_string()))?;
+            total_written = total_written.saturating_add(written);
+            if total_written > MAX_EXTRACTED_BYTES {
+                return Err(JavaError::Io(
+                    "Arhiva Java 25 depaseste limita maxima de extragere (1.5 GB).".into(),
+                ));
+            }
         }
     }
     Ok(())
@@ -340,6 +445,7 @@ mod tests {
     #[test]
     fn jvm_args_include_expected_gc_flags_and_clamped_ram() {
         let low4 = build_jvm_args_for_system(1280, GcMode::G1Gc, 4096, 4);
+        assert!(low4.contains("-Dfile.encoding=UTF-8"));
         assert!(low4.contains("-Xms256M -Xmx1280M -XX:SoftMaxHeapSize=960M"));
         assert!(!low4.contains("AlwaysPreTouch"));
         assert!(low4.contains("-XX:+UseCompactObjectHeaders"));
@@ -356,24 +462,35 @@ mod tests {
         assert!(low4.contains("-Dio.netty.allocator.useCacheForAllThreads=false"));
 
         let low6 = build_jvm_args_for_system(1536, GcMode::G1Gc, 6144, 4);
+        assert!(low6.contains("-Dfile.encoding=UTF-8"));
         assert!(low6.contains("-Xms384M -Xmx1536M -XX:SoftMaxHeapSize=1200M"));
         assert!(!low6.contains("AlwaysPreTouch"));
 
+        let mid8 = build_jvm_args_for_system(4096, GcMode::G1Gc, 8192, 4);
+        assert!(mid8.contains("-Dfile.encoding=UTF-8"));
+        assert!(mid8.contains("-Xms1024M -Xmx4096M"));
+        assert!(mid8.contains("-XX:+UseCompactObjectHeaders"));
+        assert!(mid8.contains("-XX:MaxGCPauseMillis=75"));
+        assert!(mid8.contains("-XX:CICompilerCount=2"));
+        assert!(!mid8.contains("AlwaysPreTouch"));
+
         let g1 = build_jvm_args_for_system(6144, GcMode::G1Gc, 16384, 8);
+        assert!(g1.contains("-Dfile.encoding=UTF-8"));
         assert!(g1.contains("-Xmx6144M"));
         assert!(g1.contains("-XX:+UseG1GC"));
         assert!(g1.contains("-XX:+UseCompactObjectHeaders"));
-        assert!(g1.contains("-XX:MaxGCPauseMillis=200"));
+        assert!(g1.contains("-XX:MaxGCPauseMillis=50"));
+        assert!(g1.contains("-XX:+AlwaysPreTouch"));
         assert!(!g1.contains("-XX:CICompilerCount=2"));
 
-        let quad = build_jvm_args_for_system(4096, GcMode::G1Gc, 8192, 4);
-        assert!(quad.contains("-XX:CICompilerCount=2"));
-        assert!(quad.contains("-XX:+UseCompactObjectHeaders"));
-
         let zgc = build_jvm_args_for_system(8192, GcMode::GenerationalZgc, 32768, 12);
+        assert!(zgc.contains("-Dfile.encoding=UTF-8"));
         assert!(zgc.contains("-Xmx8192M"));
         assert!(zgc.contains("-XX:+UseZGC"));
         assert!(zgc.contains("-XX:+UseCompactObjectHeaders"));
+        assert!(zgc.contains("-XX:+ZUncommit"));
+        assert!(zgc.contains("-XX:ZUncommitDelay=30"));
+        assert!(zgc.contains("-XX:+AlwaysPreTouch"));
     }
 
     #[test]

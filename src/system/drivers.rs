@@ -40,7 +40,20 @@ const NVIDIA_DRIVER_LOOKUP_BASE: &str =
     "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php";
 
 const MIN_DRIVER_BYTES: u64 = 1024 * 1024;
+const MAX_DRIVER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+const ALLOWED_DRIVER_SILENT_ARGS: &[&str] = &[
+    "-s",
+    "-overwrite",
+    "/quiet",
+    "/norestart",
+    "-passive",
+    "-noreboot",
+    "-install",
+];
+
+type NvidiaLookupEntries = Vec<(String, String)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriverInstallKind {
@@ -513,8 +526,8 @@ pub fn match_nvidia_pfid(adapter_name: &str, entries: &[(String, String)]) -> Op
         .map(|(_, n, v)| (n.to_string(), v.to_string()))
 }
 
-fn cached_nvidia_entries() -> Result<Vec<(String, String)>, String> {
-    static CACHE: OnceLock<Mutex<Option<Vec<(String, String)>>>> = OnceLock::new();
+fn cached_nvidia_entries() -> Result<NvidiaLookupEntries, String> {
+    static CACHE: OnceLock<Mutex<Option<NvidiaLookupEntries>>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock() {
         if let Some(ref entries) = *guard {
@@ -543,9 +556,16 @@ fn cached_nvidia_entries() -> Result<Vec<(String, String)>, String> {
 }
 
 fn fetch_nvidia_driver_json(pfid: &str, dch: u8) -> Result<Option<(String, String, String)>, String> {
+    let clean_pfid = pfid.trim();
+    if clean_pfid.is_empty()
+        || clean_pfid.len() > 16
+        || !clean_pfid.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Ok(None);
+    }
     let url = format!(
         "{}?func=DriverManualLookup&pfid={}&osID=57&languageCode=1033&isWHQL=1&dch={}&upCRD=0&sort1=0&numberOfResults=1",
-        NVIDIA_DRIVER_LOOKUP_BASE, pfid, dch
+        NVIDIA_DRIVER_LOOKUP_BASE, clean_pfid, dch
     );
     let client = build_driver_client(20, false).map_err(|e| e.to_string())?;
     let val: Value = client
@@ -749,7 +769,7 @@ pub fn extract_amd_minimalsetup_url(html: &str) -> Option<(String, String)> {
     while let Some(pos) = search.find(PREFIX) {
         let rest = &search[pos..];
         let end = rest
-            .find(|c: char| matches!(c, '"' | '\'' | ' ' | '<' | '>' | '\n' | '\r'))
+            .find(['"', '\'', ' ', '<', '>', '\n', '\r'])
             .unwrap_or(rest.len());
         let url = &rest[..end];
         if url.contains("minimalsetup") && url.ends_with(".exe") {
@@ -922,6 +942,67 @@ pub fn check_all_gpu_drivers(adapters: &[GpuAdapter]) -> Vec<GpuDriverReport> {
     adapters.iter().map(check_gpu_driver).collect()
 }
 
+pub fn sanitize_driver_filename(raw: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("driver-installer.exe");
+    let mut safe: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    safe = safe.replace("..", "_");
+    let trimmed = safe.trim_matches('.');
+    if trimmed.is_empty() || !trimmed.to_ascii_lowercase().ends_with(".exe") {
+        "driver-installer.exe".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn are_driver_silent_args_safe(args: &[String]) -> bool {
+    args.len() <= 4
+        && args
+            .iter()
+            .all(|a| ALLOWED_DRIVER_SILENT_ARGS.contains(&a.as_str()))
+}
+
+fn is_valid_staged_driver_exe(exe_path: &Path, drivers_dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(exe_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() < MIN_DRIVER_BYTES || meta.len() > MAX_DRIVER_BYTES
+    {
+        return false;
+    }
+    let is_exe = exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    if !is_exe {
+        return false;
+    }
+    let (Ok(canon_dir), Ok(canon_exe)) = (fs::canonicalize(drivers_dir), fs::canonicalize(exe_path))
+    else {
+        return false;
+    };
+    if !canon_exe.starts_with(&canon_dir) {
+        return false;
+    }
+    let mut magic = [0u8; 2];
+    let Ok(mut f) = File::open(&canon_exe) else {
+        return false;
+    };
+    f.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+}
+
 /// Streams an official driver installer to disk in 64 KB chunks and verifies
 /// minimum size and Windows PE `MZ` magic bytes before returning the final path.
 pub fn download_driver_package<F>(
@@ -935,21 +1016,16 @@ where
     if !is_allowed_https_url(&pkg.download_url, DRIVER_ALLOWED_HOSTS) {
         return Err("URL-ul driverului nu aparține unui server oficial autorizat.".into());
     }
+    if let Some(ref referer) = pkg.referer {
+        if !is_allowed_https_url(referer, DRIVER_ALLOWED_HOSTS) {
+            return Err("Antetul Referer al driverului nu este pe un domeniu oficial autorizat.".into());
+        }
+    }
 
     fs::create_dir_all(&paths.drivers_dir)
         .map_err(|e| format!("Nu s-a putut crea folderul pentru drivere: {}", e))?;
 
-    let safe_name: String = pkg
-        .filename
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let safe_name = sanitize_driver_filename(&pkg.filename);
     let final_path = paths.drivers_dir.join(&safe_name);
     let part_path = paths.drivers_dir.join(format!("{}.part", safe_name));
 
@@ -966,6 +1042,11 @@ where
         .map_err(|e| format!("Serverul oficial a refuzat descărcarea: {}", e))?;
 
     let total = resp.content_length();
+    if let Some(t) = total {
+        if t > MAX_DRIVER_BYTES {
+            return Err("Fișierul driverului depășește limita maximă de siguranță (2 GB).".into());
+        }
+    }
     let mut file = File::create(&part_path)
         .map_err(|e| format!("Nu s-a putut crea fișierul temporar: {}", e))?;
 
@@ -981,6 +1062,12 @@ where
         if n == 0 {
             break;
         }
+        downloaded = downloaded.saturating_add(n as u64);
+        if downloaded > MAX_DRIVER_BYTES {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err("Descărcarea driverului a depășit limita maximă de siguranță (2 GB).".into());
+        }
         if magic_len < 2 {
             let take = (2 - magic_len).min(n);
             magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
@@ -988,7 +1075,6 @@ where
         }
         file.write_all(&buf[..n])
             .map_err(|e| format!("Eroare la scrierea fișierului pe disc: {}", e))?;
-        downloaded += n as u64;
         on_progress(downloaded, total);
     }
     file.flush()
@@ -1015,6 +1101,17 @@ where
 #[cfg(windows)]
 pub fn run_driver_installer(exe_path: &Path, pkg: &DriverPackage) -> Result<String, String> {
     use std::process::Command;
+
+    if !are_driver_silent_args_safe(&pkg.silent_args) {
+        return Err("Argumente neautorizate pentru installer-ul driverului.".into());
+    }
+    if !is_allowed_https_url(&pkg.download_url, DRIVER_ALLOWED_HOSTS) {
+        return Err("Sursa driverului nu este pe un domeniu oficial autorizat.".into());
+    }
+    let paths = AppPaths::resolve();
+    if !is_valid_staged_driver_exe(exe_path, &paths.drivers_dir) {
+        return Err("Executabilul driverului nu trece verificarea de integritate și locație.".into());
+    }
 
     match pkg.install_kind {
         DriverInstallKind::StandaloneExe => {
@@ -1151,17 +1248,39 @@ fn write_driver_batch_result(result_path: &Path, result: &DriverBatchResult) {
 /// Runs queued GPU driver installers in a clean process with no OpenGL context,
 /// writes the results for the next GUI launch, and relaunches the main app.
 pub fn run_detached_driver_job(job_path: &Path) {
-    let raw = match fs::read_to_string(job_path) {
+    let paths = AppPaths::resolve();
+    let expected_job_path = driver_job_file(&paths);
+    let expected_result_path = driver_result_file(&paths);
+
+    // Strictly restrict job files to our own AppData drivers_dir/pending_driver_job.json
+    // and refuse symlinks so untrusted CLI arguments can never execute arbitrary commands.
+    let Ok(job_meta) = fs::symlink_metadata(job_path) else {
+        return;
+    };
+    if !job_meta.file_type().is_file() {
+        return;
+    }
+    let (Ok(canon_job), Ok(canon_expected)) = (
+        fs::canonicalize(job_path),
+        fs::canonicalize(&expected_job_path),
+    ) else {
+        return;
+    };
+    if canon_job != canon_expected {
+        return;
+    }
+
+    let raw = match fs::read_to_string(&canon_job) {
         Ok(s) => s,
         Err(_) => {
-            let _ = fs::remove_file(job_path);
+            let _ = fs::remove_file(&canon_job);
             return;
         }
     };
     let job: DriverBatchJob = match serde_json::from_str(&raw) {
         Ok(j) => j,
         Err(_) => {
-            let _ = fs::remove_file(job_path);
+            let _ = fs::remove_file(&canon_job);
             return;
         }
     };
@@ -1189,13 +1308,21 @@ pub fn run_detached_driver_job(job_path: &Path) {
             auto_setup_warnings: warnings,
             outcomes,
         };
-        write_driver_batch_result(&job.result_path, &result);
-        let _ = fs::remove_file(job_path);
+        write_driver_batch_result(&expected_result_path, &result);
+        let _ = fs::remove_file(&canon_job);
         return;
     }
 
     for task in &job.tasks {
-        match run_driver_installer(&task.exe_path, &task.package) {
+        let task_res = if !are_driver_silent_args_safe(&task.package.silent_args)
+            || !is_allowed_https_url(&task.package.download_url, DRIVER_ALLOWED_HOSTS)
+            || !is_valid_staged_driver_exe(&task.exe_path, &paths.drivers_dir)
+        {
+            Err("Pachetul driverului a fost respins de verificarea de securitate.".into())
+        } else {
+            run_driver_installer(&task.exe_path, &task.package)
+        };
+        match task_res {
             Ok(msg) => {
                 if job.from_auto_setup {
                     summary.push(format!("Driver GPU ({}): {}", task.adapter_name, msg));
@@ -1228,12 +1355,15 @@ pub fn run_detached_driver_job(job_path: &Path) {
         outcomes,
     };
 
-    write_driver_batch_result(&job.result_path, &result);
-    let _ = fs::remove_file(job_path);
+    write_driver_batch_result(&expected_result_path, &result);
+    let _ = fs::remove_file(&canon_job);
 
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new(&job.relaunch_exe).spawn();
+        // Always relaunch our own verified executable, never an arbitrary path from JSON.
+        if let Ok(self_exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(self_exe).spawn();
+        }
     }
 }
 
@@ -1461,5 +1591,30 @@ mod tests {
         assert!(consumed.outcomes[0].ok);
         assert!(!res_path.exists(), "result file must be deleted after reading");
         assert!(consume_driver_batch_result(&paths).is_none());
+    }
+
+    #[test]
+    fn driver_filename_and_args_validation_blocks_unsafe_inputs() {
+        assert_eq!(
+            sanitize_driver_filename("../../evil.exe"),
+            "evil.exe"
+        );
+        assert_eq!(
+            sanitize_driver_filename(".."),
+            "driver-installer.exe"
+        );
+        assert_eq!(
+            sanitize_driver_filename("not_exe.bat"),
+            "driver-installer.exe"
+        );
+        assert!(are_driver_silent_args_safe(&[
+            "-s".into(),
+            "-overwrite".into()
+        ]));
+        assert!(are_driver_silent_args_safe(&[
+            "-passive".into(),
+            "-noreboot".into()
+        ]));
+        assert!(!are_driver_silent_args_safe(&["/c".into(), "calc.exe".into()]));
     }
 }

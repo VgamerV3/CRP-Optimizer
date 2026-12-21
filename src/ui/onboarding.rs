@@ -44,7 +44,7 @@ Nimic din acești termeni nu exclude și nu limitează drepturile obligatorii ca
 --- ENGLISH SUMMARY ---
 CRP-Optimizer is provided strictly \"AS IS\" without warranty of any kind (express or implied, including merchantability, fitness for a particular purpose, or non-infringement). To the maximum extent permitted by applicable law, Cartier RP, VgamerV3, and contributors accept zero liability and no responsibility for any direct, indirect, incidental, special, or consequential damages, data loss, OS/registry/driver/launcher/game issues, hardware malfunction, or incompatibility arising from installing or using this software. You use CRP-Optimizer strictly at your own risk, acknowledge that results depend on individual hardware, and remain responsible for backing up important personal files. Mandatory statutory rights that cannot be excluded under applicable law remain unaffected.";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OnboardingState {
     #[serde(default)]
     pub terms_accepted: bool,
@@ -60,19 +60,6 @@ pub struct OnboardingState {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
-impl Default for OnboardingState {
-    fn default() -> Self {
-        Self {
-            terms_accepted: false,
-            terms_version: String::new(),
-            terms_accepted_at: None,
-            completed: false,
-            completed_version: String::new(),
-            completed_at: None,
-        }
-    }
-}
-
 impl OnboardingState {
     pub fn load(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
@@ -85,9 +72,12 @@ impl OnboardingState {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(path, json)
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
     }
 
     pub fn is_terms_valid(&self) -> bool {

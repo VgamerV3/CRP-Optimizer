@@ -100,6 +100,19 @@ pub fn register_crpoptimizer_instance(
     }
 }
 
+fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("crp.tmp");
+    fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 fn has_java_path(javaw_path: &Path) -> bool {
     !javaw_path.as_os_str().is_empty()
 }
@@ -193,7 +206,7 @@ fn register_dot_mc_profile(
         }
 
         let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-        fs::write(&profiles_file, formatted).map_err(|e| e.to_string())?;
+        write_file_atomic(&profiles_file, &formatted)?;
     }
 
     if kind == LauncherKind::TLauncher {
@@ -232,7 +245,9 @@ fn modrinth_root_and_folder(game_dir: &Path) -> (PathBuf, String) {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if parent_name.eq_ignore_ascii_case("profiles") {
+        if parent_name.eq_ignore_ascii_case("profiles")
+            || parent_name.eq_ignore_ascii_case("instances")
+        {
             if let Some(root) = parent.parent() {
                 return (root.to_path_buf(), folder_name);
             }
@@ -244,6 +259,12 @@ fn modrinth_root_and_folder(game_dir: &Path) -> (PathBuf, String) {
 }
 
 fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, String> {
+    if !table
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("Nume de tabel SQLite invalid.".into());
+    }
     let sql = format!("PRAGMA table_info({})", table);
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -320,6 +341,7 @@ fn register_modrinth_instance(
     if has_instances {
         upsert_modrinth_instances_schema(
             &mut conn,
+            &db_path,
             &folder_name,
             now,
             java_opt.as_deref(),
@@ -329,6 +351,7 @@ fn register_modrinth_instance(
     } else if has_profiles {
         upsert_modrinth_profiles_schema(
             &mut conn,
+            &db_path,
             &folder_name,
             now,
             java_opt.as_deref(),
@@ -362,6 +385,7 @@ fn map_sqlite_error(err: rusqlite::Error, db_path: &Path) -> String {
 
 fn upsert_modrinth_instances_schema(
     conn: &mut Connection,
+    db_path: &Path,
     folder_name: &str,
     now: i64,
     java_path: Option<&str>,
@@ -375,7 +399,7 @@ fn upsert_modrinth_instances_schema(
     let has_feat = inst_cols.contains("launcher_feature_version");
     let has_channel = inst_cols.contains("update_channel");
 
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| map_sqlite_error(e, db_path))?;
 
     let existing: Option<(String, Option<String>)> = tx
         .query_row(
@@ -410,7 +434,7 @@ fn upsert_modrinth_instances_schema(
                 modified = excluded.modified",
             params![inst_id, folder_name, cset_id, CRP_INSTANCE_NAME, now],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_sqlite_error(e, db_path))?;
     } else if has_feat {
         tx.execute(
             "INSERT INTO instances (
@@ -425,7 +449,7 @@ fn upsert_modrinth_instances_schema(
                 modified = excluded.modified",
             params![inst_id, folder_name, cset_id, CRP_INSTANCE_NAME, now],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_sqlite_error(e, db_path))?;
     } else {
         tx.execute(
             "INSERT INTO instances (
@@ -439,7 +463,7 @@ fn upsert_modrinth_instances_schema(
                 modified = excluded.modified",
             params![inst_id, folder_name, cset_id, CRP_INSTANCE_NAME, now],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_sqlite_error(e, db_path))?;
     }
 
     if has_csets {
@@ -457,7 +481,7 @@ fn upsert_modrinth_instances_schema(
                 modified = excluded.modified",
             params![cset_id, inst_id, TARGET_MC_VERSION, TARGET_FABRIC_LOADER, now],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_sqlite_error(e, db_path))?;
     }
 
     if has_links {
@@ -479,7 +503,7 @@ fn upsert_modrinth_instances_schema(
                 ) VALUES (?1, 'unmanaged', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
                 [&inst_id],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| map_sqlite_error(e, db_path))?;
         }
     }
 
@@ -504,15 +528,16 @@ fn upsert_modrinth_instances_schema(
              ON CONFLICT(instance_id) DO UPDATE SET overrides = excluded.overrides",
             params![inst_id, overrides_json],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_sqlite_error(e, db_path))?;
     }
 
-    tx.commit().map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| map_sqlite_error(e, db_path))?;
     Ok(())
 }
 
 fn upsert_modrinth_profiles_schema(
     conn: &mut Connection,
+    db_path: &Path,
     folder_name: &str,
     now: i64,
     java_path: Option<&str>,
@@ -522,7 +547,7 @@ fn upsert_modrinth_profiles_schema(
     let cols = table_columns(conn, "profiles")?;
     let has_feat = cols.contains("launcher_feature_version");
 
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| map_sqlite_error(e, db_path))?;
     if has_feat {
         tx.execute(
             "INSERT INTO profiles (
@@ -557,7 +582,7 @@ fn upsert_modrinth_profiles_schema(
                 ram_mb
             ],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_sqlite_error(e, db_path))?;
     } else {
         tx.execute(
             "INSERT INTO profiles (
@@ -592,9 +617,9 @@ fn upsert_modrinth_profiles_schema(
                 ram_mb
             ],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| map_sqlite_error(e, db_path))?;
     }
-    tx.commit().map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| map_sqlite_error(e, db_path))?;
     Ok(())
 }
 
@@ -658,11 +683,8 @@ fn register_prism_like_instance(
             }
         ]
     });
-    fs::write(
-        &mmc_pack_path,
-        serde_json::to_string_pretty(&mmc_pack).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let mmc_formatted = serde_json::to_string_pretty(&mmc_pack).map_err(|e| e.to_string())?;
+    write_file_atomic(&mmc_pack_path, &mmc_formatted)?;
 
     let cfg_path = instance_dir.join("instance.cfg");
     if cfg_path.exists() {
@@ -695,7 +717,7 @@ fn register_prism_like_instance(
     }
 
     let merged = merge_ini_lines(&existing, &updates);
-    fs::write(&cfg_path, merged).map_err(|e| e.to_string())?;
+    write_file_atomic(&cfg_path, &merged)?;
 
     Ok(format!(
         "Instanta '{}' (Fabric {} / MC {}) a fost inregistrata pentru {} in {}.",
@@ -820,11 +842,8 @@ fn register_atlauncher_instance(
 
     obj.insert("launcher".into(), Value::Object(launcher));
 
-    fs::write(
-        &inst_path,
-        serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    write_file_atomic(&inst_path, &formatted)?;
 
     Ok(format!(
         "Instanta '{}' (Fabric {} / MC {}) a fost inregistrata in ATLauncher ({}).",
@@ -894,11 +913,8 @@ fn register_curseforge_instance(
         obj.insert("installedAddons".into(), json!([]));
     }
 
-    fs::write(
-        &inst_path,
-        serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let formatted = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    write_file_atomic(&inst_path, &formatted)?;
 
     Ok(format!(
         "Instanta '{}' (Fabric {} / MC {}) a fost inregistrata in CurseForge ({}).",
