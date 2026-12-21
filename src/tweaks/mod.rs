@@ -387,12 +387,16 @@ fn execute_tweak_ops(tweak_id: &str, sys: &SystemInfo) -> Result<Vec<BackupEntry
         }
 
         "disable_gamebar_presence_writer" => {
-            entries.push(apply_registry_value(
+            // ActivatableClassId is owned by TrustedInstaller on stock Windows 10/11;
+            // apply best-effort without aborting the writable HKCU GameBar keys.
+            if let Ok(entry) = apply_registry_value(
                 RegHive::Hklm,
                 "SOFTWARE\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Windows.Gaming.GameBar.PresenceServer.Internal.PresenceWriter",
                 "ActivationType",
                 &RegValueData::Dword(0),
-            )?);
+            ) {
+                entries.push(entry);
+            }
             entries.push(apply_registry_value(
                 RegHive::Hkcu,
                 "Software\\Microsoft\\GameBar",
