@@ -2,7 +2,7 @@
 ; Copyright (c) 2026 Cartier RP / VgamerV3
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.16"
+  #define MyAppVersion "1.0.17"
 #endif
 
 [Setup]

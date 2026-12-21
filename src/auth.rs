@@ -1261,7 +1261,7 @@ mod tests {
             gpu_vram_mb: Some(4096),
             launcher: Some("Official".into()),
             java_version: Some("Temurin 25".into()),
-            app_version: "1.0.16".into(),
+            app_version: "1.0.17".into(),
             applied_tweaks: vec!["optimize_fps_input_lag".into()],
             game_mode_active: true,
         };
@@ -1278,7 +1278,7 @@ mod tests {
         assert_eq!(val["gpuModel"], "RTX 3050");
         assert_eq!(val["gpuVramMb"], 4096);
         assert_eq!(val["javaVersion"], "Temurin 25");
-        assert_eq!(val["appVersion"], "1.0.16");
+        assert_eq!(val["appVersion"], "1.0.17");
         assert_eq!(val["appliedTweaks"][0], "optimize_fps_input_lag");
         assert_eq!(val["gameModeActive"], true);
 
@@ -1302,7 +1302,7 @@ mod tests {
                     "gpuModel": "RTX 4070",
                     "gpuVramMb": 12288,
                     "ramTotalMb": 32768,
-                    "appVersion": "1.0.16",
+                    "appVersion": "1.0.17",
                     "lastSeenAt": "2026-12-21T18:00:00.000Z",
                     "isCurrentToken": true,
                     "isRevoked": false
@@ -1318,7 +1318,7 @@ mod tests {
                     "gpuModel": "RTX 4060 Laptop GPU",
                     "gpuVramMb": 8192,
                     "ramTotalMb": 16384,
-                    "appVersion": "1.0.16",
+                    "appVersion": "1.0.17",
                     "lastSeenAt": "2026-12-21T15:00:00.000Z",
                     "isCurrentToken": false,
                     "isRevoked": false
