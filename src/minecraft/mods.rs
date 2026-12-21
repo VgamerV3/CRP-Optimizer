@@ -94,12 +94,12 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
         CuratedMod {
             slug: "crppackoptimizer".into(),
             display_name: "CRP Pack Optimizer".into(),
-            version_label: "1.4.5".into(),
+            version_label: "1.4.6".into(),
             description_ro: "Mod oficial Cartier RP pentru încărcare rapidă a texturilor, optimizări GL 4.0 și randare adaptivă pe sisteme slabe.".into(),
-            filename: "crppackoptimizer-1.4.5.jar".into(),
-            download_url: "https://github.com/VgamerV3/crppackoptimizer/releases/download/v1.4.5/crppackoptimizer-1.4.5.jar".into(),
-            sha256: "d1f91046e40b2c2430a621fe1ee8245fd697c3a55c2ea1d26a0460107f420c94".into(),
-            sha512: "45e3d12bcfbcafd8a56013fca716a78f578564da542aea6574a43a7b428e09177ff5a252880bbc2623e019dc7a5c292a55643d6d671d640121a1b8cece51ecfc".into(),
+            filename: "crppackoptimizer-1.4.6.jar".into(),
+            download_url: "https://github.com/VgamerV3/crppackoptimizer/releases/download/v1.4.6/crppackoptimizer-1.4.6.jar".into(),
+            sha256: "262e5fb6cf5f38c148b8472203a1ee352be61ffdfd5dc9ada5122bbcd0dd36fc".into(),
+            sha512: "3c843abf0603f1354a7d3b0073d09aebd75ed9f87ff0093ad79e3d94b4a655cfdc35b3725a48e63442523d16a74c9038707722fe03884141d2013ec8dad2054e".into(),
             optional_low_ram: false,
             enabled: true,
         },
@@ -988,11 +988,11 @@ mod tests {
         assert!(mods.iter().all(|m| m.slug != "c2me-fabric"));
         assert!(mods.iter().all(|m| m.slug != "placeholder-api"));
         let crp = mods.iter().find(|m| m.slug == "crppackoptimizer").unwrap();
-        assert_eq!(crp.version_label, "1.4.5");
-        assert_eq!(crp.filename, "crppackoptimizer-1.4.5.jar");
+        assert_eq!(crp.version_label, "1.4.6");
+        assert_eq!(crp.filename, "crppackoptimizer-1.4.6.jar");
         assert_eq!(
             crp.sha256,
-            "d1f91046e40b2c2430a621fe1ee8245fd697c3a55c2ea1d26a0460107f420c94"
+            "262e5fb6cf5f38c148b8472203a1ee352be61ffdfd5dc9ada5122bbcd0dd36fc"
         );
         let fb = mods.iter().find(|m| m.slug == "fastboot26").unwrap();
         assert_eq!(fb.version_label, "1.0.3");
@@ -1065,7 +1065,7 @@ mod tests {
     fn remove_superseded_managed_jars_keeps_current_and_unrelated_mods() {
         let dir = tempfile::tempdir().unwrap();
         let old_crp = dir.path().join("crppackoptimizer-1.4.0.jar");
-        let new_crp = dir.path().join("crppackoptimizer-1.4.5.jar");
+        let new_crp = dir.path().join("crppackoptimizer-1.4.6.jar");
         let old_fb = dir.path().join("fastboot26-1.0.0.jar");
         let new_fb = dir.path().join("fastboot26-1.0.3.jar");
         let other = dir.path().join("sodium-fabric.jar");
@@ -1075,7 +1075,7 @@ mod tests {
         fs::write(&new_fb, b"new_fb").unwrap();
         fs::write(&other, b"other").unwrap();
 
-        remove_superseded_managed_jars(dir.path(), "crppackoptimizer", "crppackoptimizer-1.4.5.jar");
+        remove_superseded_managed_jars(dir.path(), "crppackoptimizer", "crppackoptimizer-1.4.6.jar");
         remove_superseded_managed_jars(dir.path(), "fastboot26", "fastboot26-1.0.3.jar");
         assert!(!old_crp.exists());
         assert!(new_crp.exists());
@@ -1142,7 +1142,7 @@ mod tests {
         let mods_dir = dir.path().join("mods");
         let manifest = ManagedModsManifest {
             schema_version: 1,
-            optimizer_version: "1.0.13".into(),
+            optimizer_version: "1.0.14".into(),
             managed_files: vec![ManagedModEntry {
                 slug: "fastboot26".into(),
                 filename: "fastboot26-1.0.3.jar".into(),

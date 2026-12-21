@@ -708,6 +708,31 @@ pub fn build_debugify_json() -> String {
     .unwrap_or_else(|_| "{\"opt_out_updater\": true}".into())
 }
 
+/// Builds `config/badoptimizations.txt` with `enable_entity_renderer_caching` disabled
+/// so BadOptimizations does not overwrite `EntityRenderDispatcher.getRenderer` in a way
+/// that conflicts with `fastboot26` or `ClientAvatarEntity` rendering.
+pub fn build_badoptimizations_txt() -> String {
+    "enable_lightmap_caching: true\n\
+     lightmap_time_change_needed_for_update: 80\n\
+     enable_sky_color_caching: true\n\
+     skycolor_time_change_needed_for_update: 3\n\
+     enable_debug_renderer_disable_if_not_needed: true\n\
+     enable_particle_manager_optimization: true\n\
+     enable_toast_optimizations: true\n\
+     enable_sky_angle_caching_in_worldrenderer: true\n\
+     enable_entity_renderer_caching: false\n\
+     enable_block_entity_renderer_caching: true\n\
+     enable_entity_flag_caching: true\n\
+     enable_remove_redundant_fov_calculations: true\n\
+     enable_remove_tutorial_if_not_demo: true\n\
+     show_f3_text: true\n\
+     ignore_mod_incompatibilities: false\n\
+     ignore_mod_cache_hooks: false\n\
+     log_config: true\n\
+     config_version: 6\n"
+        .to_string()
+}
+
 /// Sets `keepLauncherOpen: false` in the Official Minecraft Launcher `launcher_settings.json`
 /// so the 250-350 MB Chromium/CEF launcher closes cleanly while Minecraft runs.
 pub fn apply_launcher_settings_cef_fix(
@@ -872,6 +897,14 @@ pub fn apply_minecraft_presets_for_system_with_resolution(
         paths,
         backup_state,
     )?;
+    write_backed_up_config(
+        &config_dir.join("badoptimizations.txt"),
+        "mc_badoptimizations_txt",
+        "mc_bo",
+        &build_badoptimizations_txt(),
+        paths,
+        backup_state,
+    )?;
 
     if tier != PresetTier::UltraLow {
         write_backed_up_config(
@@ -917,6 +950,7 @@ const PRESET_BACKUP_KEYS: &[&str] = &[
     "mc_dynamic_fps_json",
     "mc_lithium_props",
     "mc_scalablelux_props",
+    "mc_badoptimizations_txt",
     "mc_debugify_json",
 ];
 
@@ -1244,5 +1278,12 @@ mod tests {
         let read_manual = read_world_resolution_from_mc_dir(&mc_dir).unwrap();
         assert_eq!(read_manual.mode, WorldResolutionMode::Manual(65));
         assert_eq!(read_manual.target_fps, 30);
+    }
+
+    #[test]
+    fn badoptimizations_config_disables_entity_renderer_caching() {
+        let cfg = build_badoptimizations_txt();
+        assert!(cfg.contains("enable_entity_renderer_caching: false"));
+        assert!(cfg.contains("config_version: 6"));
     }
 }
