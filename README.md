@@ -42,28 +42,28 @@ CRP-Optimizer este oferit strict **"ca atare" (AS IS)**, fără garanții, pe pr
   1. Creează Punct de Restaurare Windows (dacă nu există deja).
   2. Aplică doar optimizările Windows sigure și recomandate pentru hardware-ul detectat.
   3. Instalează **Adoptium Temurin Java 25** (verificat SHA-256), activează accelerarea GPU High-Performance și configurează profilul launcher-ului detectat.
-  4. Instalează **Fabric Loader 0.20.1 (MC 26.3)**, cele 20 de moduri de performanță verificate (inclusiv `crppackoptimizer 1.2.0`) și presetul grafic echilibrat (8-12 chunks).
+  4. Instalează **Fabric Loader 0.20.1 (MC 26.3)**, cele 20 de moduri de performanță verificate (inclusiv `crppackoptimizer 1.2.0`, `Ixeris` și `Raise Sound Limit Simplified`), profilul grafic potrivit hardware-ului (Ultra-Low 4 chunks pentru PC-uri <= 4.5 GB / iGPU slab sau 8-12 chunks pentru sisteme medii/performante) și configurările optimizate pentru Sodium, Sodium Extra, More Culling, ModernFix, CRP Pack Optimizer, Dynamic FPS, Lithium și ScalableLux.
   5. Rulează **Curățarea Sigură** pentru jurnale vechi, rapoarte de crash și cache-uri temporare.
   6. Verifică și actualizează automat driverul oficial al plăcii video (**NVIDIA**, **AMD** sau **Intel**, integrată sau dedicată) exclusiv de pe serverele oficiale ale producătorilor (inclusiv rezolvarea erorii Sodium `10.18.10.4252 -> 10.18.10.5161` pentru Intel HD 4000/2500 și Bay Trail). Dacă este necesară o actualizare, aplicația se închide scurt, instalează driverul printr-un helper separat fără OpenGL (pentru a preveni crash-ul la resetarea driverului video) și repornește automat cu rezumatul complet. Dacă nu există un driver oficial de gaming pentru o placă foarte veche, aplicația anunță clar utilizatorul să caute manual o versiune mai nouă.
 - Cardul dedicat **Driver Placă Video (NVIDIA / AMD / Intel)** de pe `1. Acasă & Pași` permite verificarea și instalarea driverului oficial și separat, cu avertizare clară pentru versiunile Intel incompatibile cu Sodium.
 - Direct sub hero se află butonul rapid **"Activează Game Mode" / "Dezactivează Game Mode"** pentru utilizare zilnică dintr-un singur click.
 
-### 2. Peste 35 de optimizări Windows 10/11 reversibile (`2. Optimizări Windows`)
-- **Memorie și Stocare:** paginare RAM adaptată sistemului (nu dezactivează niciodată pagefile-ul), SysMain, NTFS `disablelastaccess`.
-- **Grafică și Gaming:** Windows Game Mode, priorități MMCSS, dezactivare GameDVR, latență DXGI, MSI mode opțional (cu avertizare).
+### 2. Peste 40 de optimizări Windows 10/11 reversibile (`2. Optimizări Windows`)
+- **Memorie și Stocare:** paginare RAM adaptată sistemului, pagefile fix contiguu 4096 MB pe sisteme <= 6 GB RAM (cu >= 16 GB liberi pe C:), dezactivare SysMain/Superfetch păstrând activă compresia de memorie Windows (`MMAgent`), NTFS `disablelastaccess`.
+- **Grafică și Gaming:** Windows Game Mode, priorități MMCSS, dezactivare GameDVR și `GameBarPresenceWriter`, bypass DWM fullscreen (`DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE`) pentru `javaw.exe`, excluderi reversibile Windows Defender pentru `.minecraft` și Java 25, latență DXGI, MSI mode opțional (cu avertizare).
 - **Rețea și Latență:** optimizare SMB, dezactivare Dynamic Interrupt Steering, buffere Receive/Transmit suportate de driver.
-- **Interfață, Confidențialitate, Servicii și NVIDIA:** etichete clare de risc (`Sigur`, `Moderat`, `Atenție`), protecție automată pentru ecrane tactile și detectare automată NVIDIA.
+- **Interfață, Confidențialitate, Servicii și NVIDIA:** dezactivare Windows Widgets / News & Interests și aplicații UWP în fundal, etichete clare de risc (`Sigur`, `Moderat`, `Atenție`), protecție automată pentru ecrane tactile și detectare automată NVIDIA.
 
 ### 3. Minecraft, Java 25, Fabric 26.3 și 20 de Moduri Verificate (`3. Minecraft & Moduri`)
 - Detectare automată pentru 13 launcher-e: Official Minecraft Launcher, TLauncher, SKLauncher, Lunar Client, Badlion Client, FastClient, Feather Client, Prism Launcher, MultiMC, Modrinth App, ATLauncher, CurseForge și Mohist / Folder personalizat.
-- Descarcă oficial **Adoptium Temurin Java 25** cu verificare SHA-256, calculează automat RAM-ul optim și motorul GC (G1GC / Generational ZGC).
-- Instalează **Fabric 0.20.1 (MC 26.3)** și 20 de moduri de performanță verificate criptografic (SHA-256 și SHA-512), incluzând `crppackoptimizer 1.2.0`, Sodium, Lithium, FerriteCore și ModernFix. `ImmediatelyFast` și `EntityCulling` sunt excluse permanent pentru stabilitate.
-- Aplică preseturi grafice echilibrate păstrând tastele, sensibilitatea și limba jucătorului. Setările avansate rămân disponibile în secțiunile pliabile **"Opțiuni avansate"**.
+- Descarcă oficial **Adoptium Temurin Java 25** cu verificare SHA-256, calculează automat RAM-ul optim (`1280 MB` pe <= 4.5 GB RAM, `1536 MB` pe 4.5-6 GB RAM fără `AlwaysPreTouch`, și `4-8 GB` pe 8-32 GB RAM) și motorul GC (G1GC cu `UseCompactObjectHeaders` / Generational ZGC).
+- Instalează **Fabric 0.20.1 (MC 26.3)** și 20 de moduri de performanță verificate criptografic (SHA-256 și SHA-512), incluzând `crppackoptimizer 1.2.0`, Sodium, Sodium Extra, Lithium, FerriteCore, ModernFix, More Culling, ScalableLux, Ixeris și Raise Sound Limit Simplified. `ImmediatelyFast` și `EntityCulling` sunt excluse permanent pentru stabilitate.
+- Aplică preseturi grafice și configurări dedicate pentru moduri (`options.txt` cu `version:5023`, `launcher_settings.json`, `sodium-options.json`, `sodium-extra-options.json`, `moreculling.toml`, `modernfix-mixins.properties`, `crppackoptimizer.json`, `dynamic_fps.json`, `lithium.properties`, `scalablelux.properties`) păstrând tastele, sensibilitatea și limba jucătorului. Setările avansate rămân disponibile în secțiunile pliabile **"Opțiuni avansate"**.
 
 ### 4. Game Mode cu suport CPU hibrid (`4. Game Mode`)
 - Detectează automat procesoarele hibride Intel (P-core / E-core) prin `GetSystemCpuSetInformation`.
-- Alocă `javaw.exe` (Minecraft) cu prioritate ridicată pe **P-cores** și direcționează aplicațiile de fundal pe **E-cores**.
-- Restaurează automat planul de alimentare, prioritatea și afinitatea CPU la dezactivare sau la închiderea aplicației.
+- Alocă `javaw.exe` (Minecraft) cu prioritate ridicată și dezactivează EcoQoS pe **P-cores**, direcționează aplicațiile de fundal pe **E-cores**, blochează planul Intel iGPU la performanță maximă, curăță Standby List-ul și suspendă temporar `WSearch`.
+- Restaurează automat planul de alimentare, `WSearch`, prioritatea și afinitatea CPU la dezactivare sau la închiderea aplicației.
 
 ### 5. Curățare Sigură (`5. Curățare Sigură`) și Actualizări Verificate (`6. Cont & Setări`)
 - Curățarea analizează întâi fișierele temporare fără a șterge nimic și nu atinge niciodată `saves/`, conturile, `screenshots/`, `servers.dat`, `options.txt`, `config/`, `mods/` sau `resourcepacks/`.

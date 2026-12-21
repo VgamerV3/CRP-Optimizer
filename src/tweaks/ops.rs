@@ -318,6 +318,60 @@ pub fn restore_command_backup(backup: &CommandBackup) -> Result<(), TweakOpError
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
+        } else if backup.kind == "defender_exclusion_path" {
+            let escaped = escape_ps_single_quoted(&backup.target);
+            let script = format!(
+                "Remove-MpPreference -ExclusionPath '{}' -ErrorAction SilentlyContinue",
+                escaped
+            );
+            let _ = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &script,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        } else if backup.kind == "defender_exclusion_process" {
+            let escaped = escape_ps_single_quoted(&backup.target);
+            let script = format!(
+                "Remove-MpPreference -ExclusionProcess '{}' -ErrorAction SilentlyContinue",
+                escaped
+            );
+            let _ = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &script,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        } else if backup.kind == "defender_scan_cpu_load" {
+            if let Ok(val) = backup.original_value.trim().parse::<u32>() {
+                if (5..=100).contains(&val) {
+                    let script = format!(
+                        "Set-MpPreference -ScanAvgCPULoadFactor {} -ErrorAction SilentlyContinue",
+                        val
+                    );
+                    let _ = Command::new("powershell.exe")
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-Command",
+                            &script,
+                        ])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                }
+            }
         }
         Ok(())
     }
@@ -534,6 +588,195 @@ pub fn stop_onedrive_process_only() {
             .args(["/F", "/IM", "OneDrive.exe"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
+    }
+}
+
+/// Stops a validated Windows service via `sc stop` (best-effort, ignores already-stopped).
+pub fn stop_service_best_effort(service_name: &str) {
+    if !is_safe_service_name(service_name) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("sc.exe")
+            .args(["stop", service_name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+}
+
+/// Returns free disk space on `C:\` in GiB.
+pub fn c_drive_free_gb() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let path: Vec<u16> = "C:\\\0".encode_utf16().collect();
+        let mut free_avail: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut free_avail,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if ok != 0 {
+            free_avail / (1024 * 1024 * 1024)
+        } else {
+            0
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        64
+    }
+}
+
+#[cfg(windows)]
+fn escape_ps_single_quoted(input: &str) -> String {
+    input.replace('\'', "''")
+}
+
+/// Adds reversible Windows Defender exclusions for `.minecraft`, Temurin 25 directory,
+/// and exact `javaw.exe` path, and caps `ScanAvgCPULoadFactor` to 20.
+pub fn apply_defender_minecraft_exclusions(
+    mc_dir: &std::path::Path,
+    temurin_dir: &std::path::Path,
+    javaw_path: &std::path::Path,
+) -> Result<Vec<BackupEntry>, TweakOpError> {
+    let mc_str = mc_dir.to_string_lossy().to_string();
+    let temurin_str = temurin_dir.to_string_lossy().to_string();
+    let javaw_str = javaw_path.to_string_lossy().to_string();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut backups = Vec::new();
+
+        for path_str in [&mc_str, &temurin_str] {
+            let escaped = escape_ps_single_quoted(path_str);
+            let script = format!("Add-MpPreference -ExclusionPath '{}'", escaped);
+            let out = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &script,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| TweakOpError::Failed(e.to_string()))?;
+            if out.status.success() {
+                backups.push(BackupEntry::Command(CommandBackup {
+                    kind: "defender_exclusion_path".into(),
+                    target: path_str.clone(),
+                    original_value: "removed".into(),
+                }));
+            }
+        }
+
+        let javaw_escaped = escape_ps_single_quoted(&javaw_str);
+        let proc_script = format!("Add-MpPreference -ExclusionProcess '{}'", javaw_escaped);
+        if let Ok(out) = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &proc_script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                backups.push(BackupEntry::Command(CommandBackup {
+                    kind: "defender_exclusion_process".into(),
+                    target: javaw_str,
+                    original_value: "removed".into(),
+                }));
+            }
+        }
+
+        let prev_cpu = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "(Get-MpPreference).ScanAvgCPULoadFactor",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                s.parse::<u32>().ok().map(|v| v.to_string())
+            })
+            .unwrap_or_else(|| "50".into());
+
+        if let Ok(out) = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Set-MpPreference -ScanAvgCPULoadFactor 20",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                backups.push(BackupEntry::Command(CommandBackup {
+                    kind: "defender_scan_cpu_load".into(),
+                    target: "ScanAvgCPULoadFactor".into(),
+                    original_value: prev_cpu,
+                }));
+            }
+        }
+
+        Ok(backups)
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(vec![
+            BackupEntry::Command(CommandBackup {
+                kind: "defender_exclusion_path".into(),
+                target: mc_str,
+                original_value: "removed".into(),
+            }),
+            BackupEntry::Command(CommandBackup {
+                kind: "defender_exclusion_path".into(),
+                target: temurin_str,
+                original_value: "removed".into(),
+            }),
+            BackupEntry::Command(CommandBackup {
+                kind: "defender_exclusion_process".into(),
+                target: javaw_str,
+                original_value: "removed".into(),
+            }),
+            BackupEntry::Command(CommandBackup {
+                kind: "defender_scan_cpu_load".into(),
+                target: "ScanAvgCPULoadFactor".into(),
+                original_value: "50".into(),
+            }),
+        ])
     }
 }
 

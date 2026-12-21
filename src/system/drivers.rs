@@ -1110,8 +1110,8 @@ pub fn spawn_detached_driver_job(_paths: &AppPaths, _job: &DriverBatchJob) -> Re
 }
 
 #[cfg(windows)]
-fn wait_for_parent_exit(parent_pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
+fn wait_for_parent_exit(parent_pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
@@ -1119,16 +1119,34 @@ fn wait_for_parent_exit(parent_pid: u32) {
     unsafe {
         let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent_pid);
         if !handle.is_null() {
-            WaitForSingleObject(handle, 15_000);
+            let wait_res = WaitForSingleObject(handle, 30_000);
             CloseHandle(handle);
+            if wait_res != WAIT_OBJECT_0 {
+                return false;
+            }
         }
     }
     // Let Windows finish unloading OpenGL ICD DLLs before the display driver swaps.
     std::thread::sleep(std::time::Duration::from_millis(800));
+    true
 }
 
 #[cfg(not(windows))]
-fn wait_for_parent_exit(_parent_pid: u32) {}
+fn wait_for_parent_exit(_parent_pid: u32) -> bool {
+    true
+}
+
+fn write_driver_batch_result(result_path: &Path, result: &DriverBatchResult) {
+    if let Some(parent) = result_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(result) {
+        let tmp = result_path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, result_path);
+        }
+    }
+}
 
 /// Runs queued GPU driver installers in a clean process with no OpenGL context,
 /// writes the results for the next GUI launch, and relaunches the main app.
@@ -1148,11 +1166,33 @@ pub fn run_detached_driver_job(job_path: &Path) {
         }
     };
 
-    wait_for_parent_exit(job.parent_pid);
-
     let mut summary = job.auto_setup_summary;
     let mut warnings = job.auto_setup_warnings;
     let mut outcomes = Vec::new();
+
+    if !wait_for_parent_exit(job.parent_pid) {
+        let timeout_msg = "Fereastra principală nu s-a închis în 30 de secunde; instalarea driverului a fost oprită în siguranță pentru a evita un blocaj OpenGL.".to_string();
+        for task in &job.tasks {
+            if job.from_auto_setup {
+                warnings.push(format!("Driver GPU ({}): {}", task.adapter_name, timeout_msg));
+            }
+            outcomes.push(DriverBatchOutcome {
+                adapter_name: task.adapter_name.clone(),
+                title: task.package.title.clone(),
+                ok: false,
+                message: timeout_msg.clone(),
+            });
+        }
+        let result = DriverBatchResult {
+            from_auto_setup: job.from_auto_setup,
+            auto_setup_summary: summary,
+            auto_setup_warnings: warnings,
+            outcomes,
+        };
+        write_driver_batch_result(&job.result_path, &result);
+        let _ = fs::remove_file(job_path);
+        return;
+    }
 
     for task in &job.tasks {
         match run_driver_installer(&task.exe_path, &task.package) {
@@ -1188,15 +1228,7 @@ pub fn run_detached_driver_job(job_path: &Path) {
         outcomes,
     };
 
-    if let Some(parent) = job.result_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&result) {
-        let tmp = job.result_path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &job.result_path);
-        }
-    }
+    write_driver_batch_result(&job.result_path, &result);
     let _ = fs::remove_file(job_path);
 
     #[cfg(windows)]

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::system::{GpuVendor, SystemInfo};
+use crate::tweaks::ops::c_drive_free_gb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TweakCategory {
@@ -83,10 +84,20 @@ impl TweakDef {
                 if sys.has_touchscreen {
                     (
                         false,
-                        Some("Ecran tactil detectat - optimizarea a fost sarita automat pentru a nu afecta touch-ul."),
+                        Some("Ecran tactil detectat - optimizarea a fost sărită automat pentru a nu afecta touch-ul."),
                     )
                 } else {
                     (true, None)
+                }
+            }
+            "fixed_pagefile_4gb" => {
+                if sys.total_ram_mb <= 6_144 && c_drive_free_gb() >= 16 {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some("Disponibil doar pe sisteme cu <= 6 GB RAM și cel puțin 16 GB liberi pe discul C:."),
+                    )
                 }
             }
             _ => (true, None),
@@ -109,11 +120,20 @@ pub fn all_tweaks() -> Vec<TweakDef> {
         TweakDef {
             id: "modern_memory_mgmt",
             name_ro: "Management modern al memoriei Windows",
-            description_ro: "Regleaza serviciul SysMain (Superfetch) si comportamentul de preincarcare adaptiv: pe sisteme cu 16 GB+ reduce activitatea inutila pe SSD, iar pe laptopuri cu RAM redus mentine compresia sigura.",
+            description_ro: "Oprește serviciul SysMain (Superfetch) și preîncărcarea agresivă pe sisteme cu <= 6 GB RAM sau 16 GB+ RAM pentru a elibera memorie și I/O, păstrând activă compresia memoriei Windows (MMAgent).",
             category: TweakCategory::MemoryAndStorage,
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+        },
+        TweakDef {
+            id: "fixed_pagefile_4gb",
+            name_ro: "Pagefile fix contiguu 4096 MB (PC-uri <= 6 GB RAM)",
+            description_ro: "Configurează un fișier de paginare fix de 4096 MB pe C: (C:\\pagefile.sys 4096 4096) pentru a preveni blocajele de redimensionare a memoriei virtuale și crash-urile OOM pe sisteme cu 4-6 GB RAM.",
+            category: TweakCategory::MemoryAndStorage,
+            risk: RiskLevel::Moderate,
+            recommended: true,
+            warning_ro: Some("Moderat: necesită repornire PC și rezervă 4 GB pe discul C:. Complet reversibil la valorile originale."),
         },
         TweakDef {
             id: "storage_memory_opt",
@@ -143,6 +163,33 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+        },
+        TweakDef {
+            id: "java_fullscreen_bypass",
+            name_ro: "Bypass DWM Fullscreen & DPI pentru Java (javaw.exe)",
+            description_ro: "Setează DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE în AppCompatFlags\\Layers pentru javaw.exe astfel încât Minecraft în fullscreen să ocolească compoziția DWM pentru FPS mai mare și input lag mai mic.",
+            category: TweakCategory::GraphicsAndGaming,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_gamebar_presence_writer",
+            name_ro: "Dezactivare GameBarPresenceWriter (activare COM)",
+            description_ro: "Oprește activarea automată COM a GameBarPresenceWriter și panoul de pornire Game Bar pentru a elimina consumul ascuns de RAM și micro-blocajele.",
+            category: TweakCategory::GraphicsAndGaming,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "defender_minecraft_exclusions",
+            name_ro: "Excluderi Windows Defender pentru Minecraft și Java 25",
+            description_ro: "Adaugă excluderi reversibile în Windows Defender pentru .minecraft, folderul Temurin Java 25 și javaw.exe și limitează ScanAvgCPULoadFactor la 20% pentru a elimina scanările în timp real în timpul încărcării resurselor.",
+            category: TweakCategory::GraphicsAndGaming,
+            risk: RiskLevel::Moderate,
+            recommended: true,
+            warning_ro: Some("Moderat: exclude strict folderul .minecraft și Java 25 gestionat de CRP-Optimizer. Complet reversibil cu un click."),
         },
         TweakDef {
             id: "optimize_msi_interrupts",
@@ -251,6 +298,15 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             id: "disable_my_people",
             name_ro: "Dezactivare bara My People",
             description_ro: "Ascunde si dezactiveaza modulul My People din bara de activitati Windows.",
+            category: TweakCategory::VisualsAndUi,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_widgets_news",
+            name_ro: "Dezactivare Widgets și News & Interests (Windows 10/11)",
+            description_ro: "Oprește panoul Windows Widgets / News & Interests (WebView2 în fundal) eliberând 150-300 MB RAM pe sistemele cu memorie limitată.",
             category: TweakCategory::VisualsAndUi,
             risk: RiskLevel::Safe,
             recommended: true,
@@ -399,6 +455,15 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             id: "optimize_browser_background",
             name_ro: "Optimizare browsere in fundal (Chrome, Edge, Brave)",
             description_ro: "Dezactiveaza rularea in fundal si Startup Boost dupa inchiderea ferestrelor pentru Chrome, Edge si Brave.",
+            category: TweakCategory::ServicesAndSystem,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "disable_background_uwp_apps",
+            name_ro: "Oprire aplicații UWP în fundal",
+            description_ro: "Dezactivează rularea automată în fundal a aplicațiilor Microsoft Store (UWP) pentru a elibera RAM și CPU pe sisteme cu 4-8 GB RAM.",
             category: TweakCategory::ServicesAndSystem,
             risk: RiskLevel::Safe,
             recommended: true,

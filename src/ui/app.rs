@@ -17,16 +17,19 @@ use crate::minecraft::cleaner::{
     execute_clean, format_bytes_human, scan_cleanable, CleanCategory, CleanPreview,
 };
 use crate::minecraft::java::{
-    build_jvm_args, compute_recommended_ram_mb, configure_launcher_java_profile,
+    build_jvm_args_for_system, compute_recommended_ram_mb, configure_launcher_java_profile,
     download_and_install_temurin_25, enable_high_perf_gpu_for_java, find_installed_temurin_25,
     GcMode,
 };
 use crate::minecraft::launchers::{detect_launchers, DetectedLauncher, EnvRoots};
 use crate::minecraft::mods::{
-    curated_mods_for_system, install_curated_mods, install_fabric_loader_profile, CuratedMod,
+    curated_mods_for_ultra_low, install_curated_mods, install_fabric_loader_profile, CuratedMod,
     TARGET_FABRIC_LOADER, TARGET_MC_VERSION,
 };
-use crate::minecraft::presets::{apply_minecraft_presets, restore_minecraft_presets, PresetTier};
+use crate::minecraft::presets::{
+    apply_minecraft_presets_for_system, recommended_preset_for_system, restore_minecraft_presets,
+    PresetTier,
+};
 use crate::paths::AppPaths;
 use crate::system::drivers::{
     check_all_gpu_drivers, consume_driver_batch_result, download_driver_package,
@@ -277,7 +280,7 @@ impl OptimizerApp {
 
         let ram_mb = compute_recommended_ram_mb(sys_info.total_ram_mb);
         let gc_mode = recommended_gc_for_ram(sys_info.total_ram_mb);
-        let preset_tier = recommended_preset_for_ram(sys_info.total_ram_mb);
+        let preset_tier = recommended_preset_for_system(&sys_info);
 
         let (tx, rx) = mpsc::channel();
 
@@ -327,7 +330,7 @@ impl OptimizerApp {
             }
         }
 
-        let curated_mods = curated_mods_for_system(sys_info.total_ram_mb);
+        let curated_mods = curated_mods_for_ultra_low(preset_tier == PresetTier::UltraLow);
         let app = Self {
             paths,
             sys_info,
@@ -674,6 +677,11 @@ impl OptimizerApp {
                                 "Aplicația se închide scurt pentru instalarea sigură a driverului video și va reporni automat după finalizare.",
                             );
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            // Guard against a hung wglDeleteContext keeping the OpenGL context alive during WDDM reset.
+                            thread::spawn(|| {
+                                thread::sleep(Duration::from_secs(2));
+                                std::process::exit(0);
+                            });
                         }
                         Err(err) => {
                             self.busy_label = None;
@@ -716,7 +724,12 @@ impl OptimizerApp {
                             self.java_release_label = format!("Temurin {}", rel);
                             let gpu_res =
                                 enable_high_perf_gpu_for_java(&javaw, &mut self.backup_state);
-                            let args = build_jvm_args(self.ram_mb, self.gc_mode);
+                            let args = build_jvm_args_for_system(
+                                self.ram_mb,
+                                self.gc_mode,
+                                self.sys_info.total_ram_mb,
+                                self.sys_info.logical_cores,
+                            );
                             let mc_dir = self.current_mc_dir();
                             let kind = self.selected_launcher().kind;
                             let prof_res = configure_launcher_java_profile(
@@ -1049,7 +1062,12 @@ impl OptimizerApp {
         let Some(javaw) = self.installed_javaw.clone() else {
             return;
         };
-        let args = build_jvm_args(self.ram_mb, self.gc_mode);
+        let args = build_jvm_args_for_system(
+            self.ram_mb,
+            self.gc_mode,
+            self.sys_info.total_ram_mb,
+            self.sys_info.logical_cores,
+        );
         let mc_dir = self.current_mc_dir();
         let kind = self.selected_launcher().kind;
         if let Ok(g) = enable_high_perf_gpu_for_java(&javaw, &mut self.backup_state) {
@@ -1124,9 +1142,11 @@ impl OptimizerApp {
             return;
         }
         let mc_dir = self.current_mc_dir();
-        match apply_minecraft_presets(
+        match apply_minecraft_presets_for_system(
             &mc_dir,
             self.preset_tier,
+            self.sys_info.total_ram_mb,
+            self.sys_info.logical_cores,
             &self.paths,
             &mut self.backup_state,
         ) {
@@ -1327,8 +1347,8 @@ impl OptimizerApp {
         let include_gpu_drivers = self.include_gpu_drivers_in_auto;
         let ram_mb = compute_recommended_ram_mb(sys_info.total_ram_mb);
         let gc_mode = recommended_gc_for_ram(sys_info.total_ram_mb);
-        let preset_tier = recommended_preset_for_ram(sys_info.total_ram_mb);
-        let curated_mods = curated_mods_for_system(sys_info.total_ram_mb);
+        let preset_tier = recommended_preset_for_system(&sys_info);
+        let curated_mods = curated_mods_for_ultra_low(preset_tier == PresetTier::UltraLow);
         let tx = self.tx.clone();
         let egui_ctx = ctx.clone();
 
@@ -1411,7 +1431,12 @@ impl OptimizerApp {
                 }
 
                 if mc_available {
-                    let args = build_jvm_args(ram_mb, gc_mode);
+                    let args = build_jvm_args_for_system(
+                        ram_mb,
+                        gc_mode,
+                        sys_info.total_ram_mb,
+                        sys_info.logical_cores,
+                    );
                     match configure_launcher_java_profile(
                         selected_launcher.kind,
                         &mc_dir,
@@ -1460,7 +1485,14 @@ impl OptimizerApp {
                     Err(e) => warnings.push(format!("Instalare moduri: {}", e)),
                 }
 
-                match apply_minecraft_presets(&mc_dir, preset_tier, &paths, &mut backup_state) {
+                match apply_minecraft_presets_for_system(
+                    &mc_dir,
+                    preset_tier,
+                    sys_info.total_ram_mb,
+                    sys_info.logical_cores,
+                    &paths,
+                    &mut backup_state,
+                ) {
                     Ok(msg) => summary.push(format!("Preset grafic: {}", msg)),
                     Err(e) => warnings.push(format!("Preset grafic: {}", e)),
                 }
@@ -2114,8 +2146,12 @@ impl OptimizerApp {
                 ui.add_space(6.0);
 
                 let ram_gb = (self.sys_info.total_ram_mb as f64 / 1024.0).round() as u64;
-                let rec_ram_gb =
-                    compute_recommended_ram_mb(self.sys_info.total_ram_mb) as f64 / 1024.0;
+                let rec_ram_mb = compute_recommended_ram_mb(self.sys_info.total_ram_mb);
+                let rec_ram_label = if rec_ram_mb < 2048 {
+                    format!("{} MB", rec_ram_mb)
+                } else {
+                    format!("{:.0} GB", rec_ram_mb as f64 / 1024.0)
+                };
                 let launcher_text = if self.selected_launcher().detected_on_disk {
                     format!("{} (Detectat)", self.selected_launcher().kind.display_name())
                 } else {
@@ -2131,7 +2167,7 @@ impl OptimizerApp {
                     slot_tile(
                         &mut cols[0],
                         "MEMORIE RAM",
-                        &format!("{} GB total (recomandat MC: {:.0} GB)", ram_gb, rec_ram_gb),
+                        &format!("{} GB total (recomandat MC: {})", ram_gb, rec_ram_label),
                         SUCCESS,
                     );
                     slot_tile(&mut cols[1], "LAUNCHER MINECRAFT", &launcher_text, VIOLET_2);
@@ -2697,7 +2733,11 @@ impl OptimizerApp {
             tip_card(ui, false, |ui| {
                 let rec_ram = compute_recommended_ram_mb(self.sys_info.total_ram_mb);
                 let total_ram_gb = (self.sys_info.total_ram_mb as f64 / 1024.0).round() as u64;
-                let rec_ram_gb = (rec_ram as f64 / 1024.0).round() as u64;
+                let rec_ram_display = if rec_ram < 2048 {
+                    format!("{} MB", rec_ram)
+                } else {
+                    format!("{} GB", (rec_ram as f64 / 1024.0).round() as u64)
+                };
 
                 ui.horizontal(|ui| {
                     ui.label(
@@ -2717,8 +2757,8 @@ impl OptimizerApp {
                         &mut cols[0],
                         "RAM ALOCAT MINECRAFT",
                         &format!(
-                            "Recomandat automat: {} GB din {} GB",
-                            rec_ram_gb, total_ram_gb
+                            "Recomandat automat: {} din {} GB",
+                            rec_ram_display, total_ram_gb
                         ),
                         CYAN,
                     );
@@ -2774,7 +2814,7 @@ impl OptimizerApp {
                 ui.collapsing("Opțiuni avansate (RAM manual, Garbage Collector și argumente JVM)", |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Memorie alocată Minecraft (-Xmx):");
-                        ui.add(egui::Slider::new(&mut self.ram_mb, 2048..=12288).suffix(" MB"));
+                        ui.add(egui::Slider::new(&mut self.ram_mb, 768..=12288).suffix(" MB"));
                         if pixel_button(
                             ui,
                             &format!("Recomandat ({} MB)", rec_ram),
@@ -2791,7 +2831,12 @@ impl OptimizerApp {
                         GcMode::GenerationalZgc,
                         GcMode::GenerationalZgc.label_ro(),
                     );
-                    let mut jvm_preview = build_jvm_args(self.ram_mb, self.gc_mode);
+                    let mut jvm_preview = build_jvm_args_for_system(
+                        self.ram_mb,
+                        self.gc_mode,
+                        self.sys_info.total_ram_mb,
+                        self.sys_info.logical_cores,
+                    );
                     ui.label(
                         RichText::new(
                             "Argumente JVM generate (poți copia pentru clienți cu profil blocat):",
@@ -2886,13 +2931,13 @@ impl OptimizerApp {
 
             ui.add_space(8.0);
 
-            // Step 4: Balanced options.txt & Sodium Presets
+            // Step 4: Balanced options.txt & Mod Config Presets
             tip_card(ui, false, |ui| {
-                let auto_tier = recommended_preset_for_ram(self.sys_info.total_ram_mb);
+                let auto_tier = recommended_preset_for_system(&self.sys_info);
                 ui.horizontal(|ui| {
                     ui.label(
                         display_text(
-                            "Pasul 4. Preset grafic echilibrat (options.txt și Sodium)",
+                            "Pasul 4. Preset grafic și configurări moduri (options.txt + Sodium)",
                             16.0,
                         )
                         .color(VIOLET_2),
@@ -2902,7 +2947,7 @@ impl OptimizerApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Păstrează tastele, sensibilitatea și limba ta. Distanța de randare rămâne jucabilă (8-12 chunks, niciodată 2 chunks), iar fișierele originale primesc backup automat.",
+                        "Păstrează tastele, sensibilitatea și limba ta. Adaptează distanța de randare (4 chunks pe Ultra-Low sau 8-12 chunks pe restul profilurilor) și configurează automat Sodium, Sodium Extra, More Culling, ModernFix, CRP Pack Optimizer, Dynamic FPS, Lithium și ScalableLux cu backup automat.",
                     )
                     .size(12.5)
                     .color(INK_2),
@@ -3431,16 +3476,6 @@ fn recommended_gc_for_ram(total_ram_mb: u64) -> GcMode {
         GcMode::GenerationalZgc
     } else {
         GcMode::G1Gc
-    }
-}
-
-fn recommended_preset_for_ram(total_ram_mb: u64) -> PresetTier {
-    if total_ram_mb <= 8_192 {
-        PresetTier::LowEnd
-    } else if total_ram_mb <= 16_384 {
-        PresetTier::Balanced
-    } else {
-        PresetTier::HighEnd
     }
 }
 

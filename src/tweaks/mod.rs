@@ -2,12 +2,16 @@ pub mod catalog;
 pub mod ops;
 
 use crate::backup::{BackupEntry, BackupState, RegHive, RegValueData};
+use crate::minecraft::java::find_installed_temurin_25;
+use crate::minecraft::launchers::EnvRoots;
+use crate::paths::AppPaths;
 use crate::system::SystemInfo;
 use catalog::{all_tweaks, TweakDef};
 use ops::{
-    apply_msi_mode_on_gpu_and_nic, apply_nic_interrupt_steering_off, apply_nic_max_buffers,
-    apply_ntfs_disable_last_access, apply_registry_value, disable_scheduled_task, restore_entry,
-    set_service_start_type, stop_onedrive_process_only, TweakOpError,
+    apply_defender_minecraft_exclusions, apply_msi_mode_on_gpu_and_nic,
+    apply_nic_interrupt_steering_off, apply_nic_max_buffers, apply_ntfs_disable_last_access,
+    apply_registry_value, disable_scheduled_task, restore_entry, set_service_start_type,
+    stop_onedrive_process_only, stop_service_best_effort, TweakOpError,
 };
 
 pub fn apply_tweak(
@@ -138,8 +142,21 @@ fn execute_tweak_ops(tweak_id: &str, sys: &SystemInfo) -> Result<Vec<BackupEntry
 
         "modern_memory_mgmt" => {
             let pref = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters";
-            if sys.total_ram_mb >= 14_000 {
+            if sys.total_ram_mb <= 6_144 || sys.total_ram_mb >= 14_000 {
+                // Disable SysMain + Superfetch on <= 6 GB RAM (stops disk thrashing and frees RAM)
+                // and on 16 GB+ SSD systems, while keeping MMAgent Memory Compression ON.
                 if let Some(svc) = set_service_start_type("SysMain", 4)? {
+                    entries.push(svc);
+                }
+                stop_service_best_effort("SysMain");
+                entries.push(apply_registry_value(
+                    RegHive::Hklm,
+                    pref,
+                    "EnableSuperfetch",
+                    &RegValueData::Dword(0),
+                )?);
+            } else {
+                if let Some(svc) = set_service_start_type("SysMain", 3)? {
                     entries.push(svc);
                 }
                 entries.push(apply_registry_value(
@@ -148,18 +165,17 @@ fn execute_tweak_ops(tweak_id: &str, sys: &SystemInfo) -> Result<Vec<BackupEntry
                     "EnableSuperfetch",
                     &RegValueData::Dword(0),
                 )?);
-            } else {
-                // Keep SysMain on Manual for low-RAM laptops so memory management stays safe
-                if let Some(svc) = set_service_start_type("SysMain", 3)? {
-                    entries.push(svc);
-                }
-                entries.push(apply_registry_value(
-                    RegHive::Hklm,
-                    pref,
-                    "EnableSuperfetch",
-                    &RegValueData::Dword(1),
-                )?);
             }
+        }
+
+        "fixed_pagefile_4gb" => {
+            let mm = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
+            entries.push(apply_registry_value(
+                RegHive::Hklm,
+                mm,
+                "PagingFiles",
+                &RegValueData::MultiSz(vec!["C:\\pagefile.sys 4096 4096".into()]),
+            )?);
         }
 
         "storage_memory_opt" => {
@@ -353,6 +369,91 @@ fn execute_tweak_ops(tweak_id: &str, sys: &SystemInfo) -> Result<Vec<BackupEntry
                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
                 "AppCaptureEnabled",
                 &RegValueData::Dword(0),
+            )?);
+        }
+
+        "java_fullscreen_bypass" => {
+            let paths = AppPaths::resolve();
+            let javaw = find_installed_temurin_25(&paths)
+                .unwrap_or_else(|| paths.temurin_25_dir().join("bin").join("javaw.exe"));
+            let layers_key =
+                "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
+            entries.push(apply_registry_value(
+                RegHive::Hkcu,
+                layers_key,
+                &javaw.to_string_lossy(),
+                &RegValueData::Sz("DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE".into()),
+            )?);
+        }
+
+        "disable_gamebar_presence_writer" => {
+            entries.push(apply_registry_value(
+                RegHive::Hklm,
+                "SOFTWARE\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Windows.Gaming.GameBar.PresenceServer.Internal.PresenceWriter",
+                "ActivationType",
+                &RegValueData::Dword(0),
+            )?);
+            entries.push(apply_registry_value(
+                RegHive::Hkcu,
+                "Software\\Microsoft\\GameBar",
+                "UseNexusForGameBarEnabled",
+                &RegValueData::Dword(0),
+            )?);
+            entries.push(apply_registry_value(
+                RegHive::Hkcu,
+                "Software\\Microsoft\\GameBar",
+                "ShowStartupPanel",
+                &RegValueData::Dword(0),
+            )?);
+        }
+
+        "defender_minecraft_exclusions" => {
+            let roots = EnvRoots::from_env();
+            let mc_dir = roots.appdata.join(".minecraft");
+            let paths = AppPaths::resolve();
+            let temurin_dir = paths.temurin_25_dir();
+            let javaw = find_installed_temurin_25(&paths)
+                .unwrap_or_else(|| temurin_dir.join("bin").join("javaw.exe"));
+            entries.extend(apply_defender_minecraft_exclusions(
+                &mc_dir,
+                &temurin_dir,
+                &javaw,
+            )?);
+        }
+
+        "disable_widgets_news" => {
+            entries.push(apply_registry_value(
+                RegHive::Hklm,
+                "SOFTWARE\\Policies\\Microsoft\\Dsh",
+                "AllowNewsAndInterests",
+                &RegValueData::Dword(0),
+            )?);
+            entries.push(apply_registry_value(
+                RegHive::Hkcu,
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                "TaskbarDa",
+                &RegValueData::Dword(0),
+            )?);
+            entries.push(apply_registry_value(
+                RegHive::Hklm,
+                "SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Feeds",
+                "EnableFeeds",
+                &RegValueData::Dword(0),
+            )?);
+        }
+
+        "disable_background_uwp_apps" => {
+            entries.push(apply_registry_value(
+                RegHive::Hkcu,
+                "Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications",
+                "GlobalUserDisabled",
+                &RegValueData::Dword(1),
+            )?);
+            entries.push(apply_registry_value(
+                RegHive::Hklm,
+                "SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy",
+                "LetAppsRunInBackground",
+                &RegValueData::Dword(2),
             )?);
         }
 
@@ -794,14 +895,42 @@ mod tests {
         let sys = mock_sys(GpuVendor::Nvidia, false, 16384);
         let mut state = BackupState::default();
 
+        let expected_applicable = all_tweaks()
+            .iter()
+            .filter(|t| t.applicability(&sys).0)
+            .count();
         let (applied, errors) = apply_all_applicable(&sys, &mut state);
         assert!(errors.is_empty(), "Unexpected errors: {:?}", errors);
-        assert_eq!(applied, all_tweaks().len());
+        assert_eq!(applied, expected_applicable);
         assert_eq!(state.applied_tweak_ids().len(), applied);
 
         let (reverted, rev_errors) = revert_all_tweaks(&mut state);
         assert!(rev_errors.is_empty(), "Unexpected revert errors: {:?}", rev_errors);
         assert_eq!(reverted, applied);
         assert!(state.applied_tweak_ids().is_empty());
+    }
+
+    #[test]
+    fn low_ram_4gb_enables_fixed_pagefile_and_disables_sysmain() {
+        let low = mock_sys(GpuVendor::Intel, false, 4096);
+        let high = mock_sys(GpuVendor::Nvidia, false, 16384);
+
+        let pf = find_tweak("fixed_pagefile_4gb").unwrap();
+        assert!(pf.applicability(&low).0);
+        assert!(!pf.applicability(&high).0);
+
+        let mut state = BackupState::default();
+        apply_tweak("fixed_pagefile_4gb", &low, &mut state).unwrap();
+        apply_tweak("modern_memory_mgmt", &low, &mut state).unwrap();
+        apply_tweak("disable_widgets_news", &low, &mut state).unwrap();
+        apply_tweak("disable_background_uwp_apps", &low, &mut state).unwrap();
+        apply_tweak("disable_gamebar_presence_writer", &low, &mut state).unwrap();
+        apply_tweak("defender_minecraft_exclusions", &low, &mut state).unwrap();
+        apply_tweak("java_fullscreen_bypass", &low, &mut state).unwrap();
+
+        assert_eq!(state.applied_tweak_ids().len(), 7);
+        let (reverted, errs) = revert_all_tweaks(&mut state);
+        assert!(errs.is_empty());
+        assert_eq!(reverted, 7);
     }
 }

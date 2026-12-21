@@ -43,8 +43,10 @@ impl GcMode {
 
 /// Scales Minecraft `-Xmx` RAM safely based on host RAM (in MB).
 pub fn compute_recommended_ram_mb(total_system_ram_mb: u64) -> u64 {
-    if total_system_ram_mb <= 5_120 {
-        2560
+    if total_system_ram_mb <= 4_608 {
+        1280
+    } else if total_system_ram_mb <= 6_144 {
+        1536
     } else if total_system_ram_mb <= 10_240 {
         4096
     } else if total_system_ram_mb <= 20_480 {
@@ -54,27 +56,89 @@ pub fn compute_recommended_ram_mb(total_system_ram_mb: u64) -> u64 {
     }
 }
 
-/// Builds safe, tuned Java 25 JVM arguments for Minecraft Fabric 26.3.
-pub fn build_jvm_args(ram_mb: u64, gc_mode: GcMode) -> String {
+/// Builds safe, tuned Java 25 JVM arguments for Minecraft Fabric 26.3,
+/// adapting heap sizing, pre-touching, and JIT compiler threads to host RAM and CPU cores.
+pub fn build_jvm_args_for_system(
+    ram_mb: u64,
+    gc_mode: GcMode,
+    total_ram_mb: u64,
+    logical_cores: usize,
+) -> String {
+    if total_ram_mb <= 4_608 {
+        let xmx = ram_mb.clamp(768, 1536);
+        let soft = if xmx == 1280 {
+            960
+        } else {
+            (xmx * 3 / 4).max(512)
+        };
+        return format!(
+            "-Xms256M -Xmx{}M -XX:SoftMaxHeapSize={}M -XX:+UseG1GC -XX:+UseCompactObjectHeaders \
+             -XX:+UseStringDeduplication -XX:G1HeapRegionSize=4M -XX:MaxGCPauseMillis=75 \
+             -XX:InitiatingHeapOccupancyPercent=35 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 \
+             -XX:G1PeriodicGCInterval=30000 -XX:+G1PeriodicGCInvokesConcurrent \
+             -XX:+ExplicitGCInvokesConcurrent -XX:CICompilerCount=2 -XX:ReservedCodeCacheSize=96M \
+             -XX:CompileThresholdScaling=1.5 -Xss512k -XX:MaxDirectMemorySize=256M \
+             -Dio.netty.allocator.numDirectArenas=1 -Dio.netty.allocator.maxOrder=3 \
+             -Dio.netty.allocator.useCacheForAllThreads=false",
+            xmx, soft
+        );
+    }
+
+    if total_ram_mb <= 6_144 {
+        let xmx = ram_mb.clamp(1024, 2048);
+        let soft = if xmx == 1536 {
+            1200
+        } else {
+            (xmx * 3 / 4).max(768)
+        };
+        return format!(
+            "-Xms384M -Xmx{}M -XX:SoftMaxHeapSize={}M -XX:+UseG1GC -XX:+UseCompactObjectHeaders \
+             -XX:+UseStringDeduplication -XX:G1HeapRegionSize=4M -XX:MaxGCPauseMillis=75 \
+             -XX:InitiatingHeapOccupancyPercent=35 -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 \
+             -XX:G1PeriodicGCInterval=30000 -XX:+G1PeriodicGCInvokesConcurrent \
+             -XX:+ExplicitGCInvokesConcurrent -XX:CICompilerCount=2 -XX:ReservedCodeCacheSize=96M \
+             -XX:CompileThresholdScaling=1.5 -Xss512k -XX:MaxDirectMemorySize=256M \
+             -Dio.netty.allocator.numDirectArenas=1 -Dio.netty.allocator.maxOrder=3 \
+             -Dio.netty.allocator.useCacheForAllThreads=false",
+            xmx, soft
+        );
+    }
+
     let clamped = ram_mb.clamp(2048, 12288);
     let xms = (clamped / 2).max(1024);
+    let ci_flag = if logical_cores <= 4 {
+        " -XX:CICompilerCount=2"
+    } else {
+        ""
+    };
 
     match gc_mode {
         GcMode::G1Gc => format!(
-            "-Xmx{}M -Xms{}M -XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=200 \
-             -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:+AlwaysPreTouch \
-             -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=8M \
-             -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5 -XX:G1MixedGCCountTarget=4 \
-             -XX:InitiatingHeapOccupancyPercent=15 -XX:G1MixedGCLiveThresholdPercent=90 \
-             -XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 -XX:+PerfDisableSharedMem \
-             -XX:MaxTenuringThreshold=1",
-            clamped, xms
+            "-Xmx{}M -Xms{}M -XX:+UseG1GC -XX:+UseCompactObjectHeaders -XX:+ParallelRefProcEnabled \
+             -XX:MaxGCPauseMillis=200 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC \
+             -XX:+AlwaysPreTouch -XX:G1NewSizePercent=30 -XX:G1MaxNewSizePercent=40 \
+             -XX:G1HeapRegionSize=8M -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5 \
+             -XX:G1MixedGCCountTarget=4 -XX:InitiatingHeapOccupancyPercent=15 \
+             -XX:G1MixedGCLiveThresholdPercent=90 -XX:G1RSetUpdatingPauseTimePercent=5 \
+             -XX:SurvivorRatio=32 -XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1{}",
+            clamped, xms, ci_flag
         ),
         GcMode::GenerationalZgc => format!(
-            "-Xmx{}M -Xms{}M -XX:+UseZGC -XX:+UnlockExperimentalVMOptions \
-             -XX:+DisableExplicitGC -XX:+AlwaysPreTouch -XX:+PerfDisableSharedMem",
-            clamped, xms
+            "-Xmx{}M -Xms{}M -XX:+UseZGC -XX:+UseCompactObjectHeaders \
+             -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:+AlwaysPreTouch \
+             -XX:+PerfDisableSharedMem{}",
+            clamped, xms, ci_flag
         ),
+    }
+}
+
+/// Builds tuned Java 25 JVM arguments for Minecraft Fabric 26.3 using default host profile.
+pub fn build_jvm_args(ram_mb: u64, gc_mode: GcMode) -> String {
+    if ram_mb <= 1_536 {
+        let inferred_host = if ram_mb <= 1_280 { 4_096 } else { 6_144 };
+        build_jvm_args_for_system(ram_mb, gc_mode, inferred_host, 4)
+    } else {
+        build_jvm_args_for_system(ram_mb, gc_mode, 16_384, 8)
     }
 }
 
@@ -195,14 +259,15 @@ fn extract_zip_safely(zip_bytes: &[u8], dest: &Path) -> Result<(), JavaError> {
     Ok(())
 }
 
-/// Registers High-Performance GPU acceleration (`GpuPreference=2;`) for the given `javaw.exe`
-/// under `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` with full backup support.
+/// Registers High-Performance GPU acceleration (`GpuPreference=2;`) and disables
+/// fullscreen DWM optimizations (`DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE`) for the given
+/// `javaw.exe` with full backup support.
 pub fn enable_high_perf_gpu_for_java(
     javaw_path: &Path,
     backup_state: &mut BackupState,
 ) -> Result<String, JavaError> {
     let key_name = javaw_path.to_string_lossy().to_string();
-    let entry = apply_registry_value(
+    let gpu_entry = apply_registry_value(
         RegHive::Hkcu,
         "Software\\Microsoft\\DirectX\\UserGpuPreferences",
         &key_name,
@@ -210,9 +275,17 @@ pub fn enable_high_perf_gpu_for_java(
     )
     .map_err(|e| JavaError::Io(e.to_string()))?;
 
-    backup_state.record_tweak_if_absent("mc_java_high_perf_gpu", vec![entry]);
+    let compat_entry = apply_registry_value(
+        RegHive::Hkcu,
+        "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers",
+        &key_name,
+        &RegValueData::Sz("DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE".into()),
+    )
+    .map_err(|e| JavaError::Io(e.to_string()))?;
+
+    backup_state.record_tweak_if_absent("mc_java_high_perf_gpu", vec![gpu_entry, compat_entry]);
     Ok(format!(
-        "Accelerare GPU High-Performance activata pentru {}",
+        "Accelerare GPU High-Performance și bypass fullscreen DWM activate pentru {}",
         key_name
     ))
 }
@@ -300,7 +373,9 @@ mod tests {
 
     #[test]
     fn ram_scaling_matches_host_memory_tiers() {
-        assert_eq!(compute_recommended_ram_mb(4096), 2560);
+        assert_eq!(compute_recommended_ram_mb(4096), 1280);
+        assert_eq!(compute_recommended_ram_mb(4608), 1280);
+        assert_eq!(compute_recommended_ram_mb(6144), 1536);
         assert_eq!(compute_recommended_ram_mb(8192), 4096);
         assert_eq!(compute_recommended_ram_mb(16384), 6144);
         assert_eq!(compute_recommended_ram_mb(32768), 8192);
@@ -308,14 +383,41 @@ mod tests {
 
     #[test]
     fn jvm_args_include_expected_gc_flags_and_clamped_ram() {
-        let g1 = build_jvm_args(6144, GcMode::G1Gc);
+        let low4 = build_jvm_args_for_system(1280, GcMode::G1Gc, 4096, 4);
+        assert!(low4.contains("-Xms256M -Xmx1280M -XX:SoftMaxHeapSize=960M"));
+        assert!(!low4.contains("AlwaysPreTouch"));
+        assert!(low4.contains("-XX:+UseCompactObjectHeaders"));
+        assert!(low4.contains("-XX:+UseStringDeduplication"));
+        assert!(low4.contains("-XX:G1HeapRegionSize=4M"));
+        assert!(low4.contains("-XX:MaxGCPauseMillis=75"));
+        assert!(low4.contains("-XX:CICompilerCount=2"));
+        assert!(low4.contains("-XX:ReservedCodeCacheSize=96M"));
+        assert!(low4.contains("-XX:CompileThresholdScaling=1.5"));
+        assert!(low4.contains("-Xss512k"));
+        assert!(low4.contains("-XX:MaxDirectMemorySize=256M"));
+        assert!(low4.contains("-Dio.netty.allocator.numDirectArenas=1"));
+        assert!(low4.contains("-Dio.netty.allocator.maxOrder=3"));
+        assert!(low4.contains("-Dio.netty.allocator.useCacheForAllThreads=false"));
+
+        let low6 = build_jvm_args_for_system(1536, GcMode::G1Gc, 6144, 4);
+        assert!(low6.contains("-Xms384M -Xmx1536M -XX:SoftMaxHeapSize=1200M"));
+        assert!(!low6.contains("AlwaysPreTouch"));
+
+        let g1 = build_jvm_args_for_system(6144, GcMode::G1Gc, 16384, 8);
         assert!(g1.contains("-Xmx6144M"));
         assert!(g1.contains("-XX:+UseG1GC"));
+        assert!(g1.contains("-XX:+UseCompactObjectHeaders"));
         assert!(g1.contains("-XX:MaxGCPauseMillis=200"));
+        assert!(!g1.contains("-XX:CICompilerCount=2"));
 
-        let zgc = build_jvm_args(8192, GcMode::GenerationalZgc);
+        let quad = build_jvm_args_for_system(4096, GcMode::G1Gc, 8192, 4);
+        assert!(quad.contains("-XX:CICompilerCount=2"));
+        assert!(quad.contains("-XX:+UseCompactObjectHeaders"));
+
+        let zgc = build_jvm_args_for_system(8192, GcMode::GenerationalZgc, 32768, 12);
         assert!(zgc.contains("-Xmx8192M"));
         assert!(zgc.contains("-XX:+UseZGC"));
+        assert!(zgc.contains("-XX:+UseCompactObjectHeaders"));
     }
 
     #[test]

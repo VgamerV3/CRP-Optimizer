@@ -3,10 +3,12 @@ use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::backup::BackupState;
 use crate::paths::AppPaths;
+use crate::system::{GpuVendor, SystemInfo};
 
 #[derive(Debug, Error)]
 pub enum PresetError {
@@ -16,6 +18,7 @@ pub enum PresetError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PresetTier {
+    UltraLow,
     LowEnd,
     Balanced,
     HighEnd,
@@ -23,6 +26,7 @@ pub enum PresetTier {
 
 impl PresetTier {
     pub const ALL: &'static [PresetTier] = &[
+        PresetTier::UltraLow,
         PresetTier::LowEnd,
         PresetTier::Balanced,
         PresetTier::HighEnd,
@@ -30,7 +34,8 @@ impl PresetTier {
 
     pub fn label_ro(&self) -> &'static str {
         match self {
-            PresetTier::LowEnd => "Performanta (8 chunks, laptop / PC slab)",
+            PresetTier::UltraLow => "Ultra-Low (4 chunks, PC 4 GB RAM / iGPU foarte slab)",
+            PresetTier::LowEnd => "Performanță (8 chunks, laptop / PC slab)",
             PresetTier::Balanced => "Echilibrat (10 chunks, recomandat)",
             PresetTier::HighEnd => "Calitate & FPS (12 chunks, PC performant)",
         }
@@ -38,6 +43,7 @@ impl PresetTier {
 
     pub fn render_distance(&self) -> u32 {
         match self {
+            PresetTier::UltraLow => 4,
             PresetTier::LowEnd => 8,
             PresetTier::Balanced => 10,
             PresetTier::HighEnd => 12,
@@ -46,6 +52,7 @@ impl PresetTier {
 
     pub fn simulation_distance(&self) -> u32 {
         match self {
+            PresetTier::UltraLow => 4,
             PresetTier::LowEnd => 6,
             PresetTier::Balanced => 8,
             PresetTier::HighEnd => 10,
@@ -54,6 +61,7 @@ impl PresetTier {
 
     pub fn entity_distance_scaling(&self) -> &'static str {
         match self {
+            PresetTier::UltraLow => "0.5",
             PresetTier::LowEnd => "0.75",
             PresetTier::Balanced => "1.0",
             PresetTier::HighEnd => "1.25",
@@ -61,25 +69,191 @@ impl PresetTier {
     }
 }
 
+/// Detects ultra-weak integrated GPUs (such as Intel Bay Trail / Braswell / Cherry Trail
+/// or legacy Intel HD Graphics without a numeric model suffix) when no discrete GPU is present.
+pub fn is_ultra_weak_igpu(sys: &SystemInfo) -> bool {
+    let primary = sys.gpus.first();
+    let has_discrete = sys
+        .gpus
+        .iter()
+        .any(|g| !g.is_integrated && g.vendor != GpuVendor::Unknown);
+    if has_discrete {
+        return false;
+    }
+
+    let gpu_lower = primary
+        .map(|g| g.name.as_str())
+        .unwrap_or(&sys.gpu_model)
+        .trim()
+        .to_ascii_lowercase();
+    let cpu_lower = sys.cpu_model.trim().to_ascii_lowercase();
+
+    // Known Bay Trail / Sandy Bridge ultra-weak Intel PCI device IDs
+    if let Some(dev_id) = primary.and_then(|g| g.pci_device_id.as_deref()) {
+        let up = dev_id.to_ascii_uppercase();
+        if matches!(
+            up.as_str(),
+            "0F30" | "0F31" | "0F32" | "0F33" | "0102" | "0106" | "0112" | "0116" | "0122" | "0126"
+        ) {
+            return true;
+        }
+    }
+
+    // Legacy Intel HD Graphics with no model number (Bay Trail, Celeron/Pentium N-series, Atom)
+    let is_plain_intel_hd = matches!(
+        gpu_lower.as_str(),
+        "intel(r) hd graphics"
+            | "intel hd graphics"
+            | "intel(r) hd graphics family"
+            | "intel hd graphics family"
+    );
+    if is_plain_intel_hd {
+        return true;
+    }
+
+    let is_intel_gpu = primary
+        .map(|g| g.vendor == GpuVendor::Intel)
+        .unwrap_or(sys.gpu_vendor == GpuVendor::Intel);
+    if is_intel_gpu {
+        const BAY_TRAIL_MARKERS: &[&str] = &[
+            "n280", "n281", "n283", "n284", "n292", "n293", "n294", "n305", "n306", "n315",
+            "n316", "n351", "n352", "n353", "n354", "n370", "n371", "j180", "j190", "j285",
+            "j290", "z373", "z374", "z377", "z379", "x5-z8",
+        ];
+        if (cpu_lower.contains("celeron")
+            || cpu_lower.contains("pentium")
+            || cpu_lower.contains("atom"))
+            && BAY_TRAIL_MARKERS.iter().any(|m| cpu_lower.contains(m))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Automatically selects the best graphics preset tier for the detected hardware.
+pub fn recommended_preset_for_system(sys: &SystemInfo) -> PresetTier {
+    if sys.total_ram_mb <= 4_608 || is_ultra_weak_igpu(sys) {
+        PresetTier::UltraLow
+    } else if sys.total_ram_mb <= 8_192 {
+        PresetTier::LowEnd
+    } else if sys.total_ram_mb <= 16_384 {
+        PresetTier::Balanced
+    } else {
+        PresetTier::HighEnd
+    }
+}
+
+/// Checks supported Windows display modes to pick `1024x576` for Ultra-Low fullscreen,
+/// falling back safely to `1280x720` or native resolution (`""`) if unsupported.
+#[cfg(windows)]
+pub fn detect_ultralow_fullscreen_resolution() -> String {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW};
+
+    let mut has_1024x576 = false;
+    let mut has_1280x720 = false;
+    let mut mode_num: u32 = 0;
+
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        while EnumDisplaySettingsW(std::ptr::null(), mode_num, &mut dm) != 0 {
+            if dm.dmPelsWidth == 1024 && dm.dmPelsHeight == 576 {
+                has_1024x576 = true;
+                break;
+            }
+            if dm.dmPelsWidth == 1280 && dm.dmPelsHeight == 720 {
+                has_1280x720 = true;
+            }
+            mode_num = mode_num.saturating_add(1);
+            if mode_num > 4096 {
+                break;
+            }
+        }
+    }
+
+    if has_1024x576 {
+        "1024x576".into()
+    } else if has_1280x720 {
+        "1280x720".into()
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_ultralow_fullscreen_resolution() -> String {
+    "1024x576".into()
+}
+
 /// Merges preset keys into existing `options.txt` content without deleting user keybinds,
 /// mouse sensitivity, language, or resource packs.
 pub fn merge_options_txt(existing: &str, tier: PresetTier) -> String {
+    merge_options_txt_with_resolution(existing, tier, "1024x576")
+}
+
+pub fn merge_options_txt_with_resolution(
+    existing: &str,
+    tier: PresetTier,
+    ultralow_fullscreen_res: &str,
+) -> String {
     let mut updates: BTreeMap<&str, String> = BTreeMap::new();
+    // Always pin data version 5023 (MC 26.3) so DataFixerUpper does not wake up on startup.
+    updates.insert("version", "5023".into());
+    updates.insert("tutorialStep", "none".into());
     updates.insert("renderDistance", tier.render_distance().to_string());
     updates.insert("simulationDistance", tier.simulation_distance().to_string());
     updates.insert(
         "entityDistanceScaling",
         tier.entity_distance_scaling().to_string(),
     );
-    updates.insert("graphicsMode", "0".into()); // Fast graphics
-    updates.insert("particles", if tier == PresetTier::LowEnd { "1" } else { "0" }.into());
-    updates.insert("renderClouds", "\"fast\"".into());
-    updates.insert("entityShadows", if tier == PresetTier::LowEnd { "false" } else { "true" }.into());
-    updates.insert("biomeBlendRadius", if tier == PresetTier::LowEnd { "1" } else { "2" }.into());
-    updates.insert("mipmapLevels", "2".into());
+    updates.insert("graphicsMode", "0".into());
     updates.insert("enableVsync", "false".into());
-    updates.insert("maxFps", "260".into());
     updates.insert("prioritizeChunkUpdates", "2".into());
+
+    if tier == PresetTier::UltraLow {
+        updates.insert("ao", "false".into());
+        updates.insert("mipmapLevels", "0".into());
+        updates.insert("textureFiltering", "0".into());
+        updates.insert("maxAnisotropyBit", "0".into());
+        updates.insert("improvedTransparency", "false".into());
+        updates.insert("renderClouds", "\"false\"".into());
+        updates.insert("particles", "2".into());
+        updates.insert("biomeBlendRadius", "0".into());
+        updates.insert("entityShadows", "false".into());
+        updates.insert("menuBackgroundBlurriness", "0".into());
+        updates.insert("glintStrength", "0.0".into());
+        updates.insert("maxFps", "60".into());
+        updates.insert("fullscreen", "true".into());
+        if !ultralow_fullscreen_res.is_empty() {
+            updates.insert(
+                "fullscreenResolution",
+                format!("\"{}\"", ultralow_fullscreen_res),
+            );
+        }
+    } else {
+        updates.insert(
+            "particles",
+            if tier == PresetTier::LowEnd { "1" } else { "0" }.into(),
+        );
+        updates.insert("renderClouds", "\"fast\"".into());
+        updates.insert(
+            "entityShadows",
+            if tier == PresetTier::LowEnd {
+                "false"
+            } else {
+                "true"
+            }
+            .into(),
+        );
+        updates.insert(
+            "biomeBlendRadius",
+            if tier == PresetTier::LowEnd { "1" } else { "2" }.into(),
+        );
+        updates.insert("mipmapLevels", "2".into());
+        updates.insert("maxFps", "260".into());
+    }
 
     let mut seen = BTreeMap::new();
     let mut lines: Vec<String> = Vec::new();
@@ -106,46 +280,281 @@ pub fn merge_options_txt(existing: &str, tier: PresetTier) -> String {
     out
 }
 
-pub fn build_sodium_options_json(tier: PresetTier) -> String {
-    let quality = match tier {
-        PresetTier::LowEnd => "FAST",
-        PresetTier::Balanced => "FAST",
-        PresetTier::HighEnd => "FANCY",
-    };
-    let weather = match tier {
-        PresetTier::LowEnd => "FAST",
-        _ => "DEFAULT",
+/// Builds `config/sodium-options.json` using the exact Sodium 0.9.4+mc26.3 schema.
+pub fn build_sodium_options_json(tier: PresetTier, logical_cores: usize) -> String {
+    let chunk_builder_threads = if logical_cores <= 4 { 1 } else { 0 };
+    let use_spherical_render_fog = matches!(tier, PresetTier::UltraLow | PresetTier::LowEnd);
+    let quad_splitting_mode = match tier {
+        PresetTier::UltraLow | PresetTier::LowEnd => "OFF",
+        PresetTier::Balanced | PresetTier::HighEnd => "SAFE",
     };
 
     let json = serde_json::json!({
         "quality": {
-            "cloud_quality": "FAST",
-            "weather_quality": weather,
-            "leaves_quality": quality,
-            "enable_vignette": false
-        },
-        "advanced": {
-            "enable_memory_tracing": false,
-            "use_persistent_mapping": true,
-            "cpu_render_ahead_limit": 3
+            "hidden_fluid_culling": true,
+            "improved_fluid_shaping": false,
+            "use_closest_point_entity_sort": false,
+            "pixel_filtering_mode": "NEAREST"
         },
         "performance": {
-            "chunk_builder_threads": 0,
-            "always_defer_chunk_updates_v2": true,
+            "chunk_builder_threads": chunk_builder_threads,
+            "chunk_build_defer_mode": "ALWAYS",
             "animate_only_visible_textures": true,
             "use_entity_culling": true,
             "use_fog_occlusion": true,
+            "use_spherical_render_fog": use_spherical_render_fog,
             "use_block_face_culling": true,
-            "use_no_error_g_l_context": true
+            "use_no_error_g_l_context": true,
+            "quad_splitting_mode": quad_splitting_mode
+        },
+        "advanced": {
+            "enable_memory_tracing": false
+        },
+        "debug": {
+            "terrain_sorting_enabled": true
         }
     });
 
     serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".into())
 }
 
-pub fn apply_minecraft_presets(
+/// Builds `config/sodium-extra-options.json` preserving custom CRP animations/particles
+/// and fog while disabling costly vanilla animated sprites, ambient spores, moon/stars, and toasts.
+pub fn build_sodium_extra_options_json() -> String {
+    let json = serde_json::json!({
+        "animation_settings": {
+            "animation": true,
+            "water": false,
+            "lava": false,
+            "fire": false,
+            "portal": false,
+            "block_animations": false,
+            "sculk_sensor": false
+        },
+        "particle_settings": {
+            "particles": true,
+            "rain_splash": false,
+            "block_break": false,
+            "block_breaking": false,
+            "other_map": {
+                "minecraft:crimson_spore": false,
+                "minecraft:warped_spore": false,
+                "minecraft:white_ash": false,
+                "minecraft:ash": false,
+                "minecraft:spore_blossom_air": false,
+                "minecraft:falling_spore_blossom": false
+            }
+        },
+        "detail_settings": {
+            "moon": false,
+            "stars": false
+        },
+        "extra_settings": {
+            "advancement_toast": false,
+            "recipe_toast": false,
+            "tutorial_toast": false,
+            "prevent_shaders": false
+        }
+    });
+
+    serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".into())
+}
+
+/// Builds `config/moreculling.toml` (TOML format).
+pub fn build_moreculling_toml(tier: PresetTier) -> String {
+    let leaves_mode = match tier {
+        PresetTier::UltraLow => "FAST",
+        PresetTier::LowEnd | PresetTier::Balanced => "CHECK",
+        PresetTier::HighEnd => "DEFAULT",
+    };
+    let item_frame_lod_range = match tier {
+        PresetTier::UltraLow => 32,
+        PresetTier::LowEnd => 48,
+        PresetTier::Balanced | PresetTier::HighEnd => 96,
+    };
+
+    format!(
+        "version = 1\n\
+         useBlockStateCulling = true\n\
+         useCustomItemFrameRenderer = true\n\
+         itemFrameMapCulling = true\n\
+         useItemFrameLOD = true\n\
+         itemFrameLODRange = {item_frame_lod_range}\n\
+         useItemFrame3FaceCulling = true\n\
+         itemFrame3FaceCullingRange = 4.0\n\
+         paintingCulling = true\n\
+         leavesCullingMode = \"{leaves_mode}\"\n\
+         includeMangroveRoots = true\n\
+         endGatewayCulling = true\n\
+         signTextCulling = true\n\
+         rainCulling = true\n\
+         useOnModdedBlocksByDefault = true\n"
+    )
+}
+
+/// Builds `config/modernfix-mixins.properties` with safe memory/startup mixins only.
+pub fn build_modernfix_properties() -> String {
+    "mixin.perf.clear_mixin_classinfo=true\n\
+     mixin.perf.compact_entity_models=true\n\
+     mixin.perf.dynamic_languages=true\n"
+        .to_string()
+}
+
+/// Builds `config/crppackoptimizer.json` tuned to host RAM and logical core count.
+pub fn build_crppackoptimizer_json(
+    tier: PresetTier,
+    total_ram_mb: u64,
+    logical_cores: usize,
+) -> String {
+    let opt_mem_mib = if tier == PresetTier::UltraLow || total_ram_mb < 8_192 {
+        64
+    } else {
+        128
+    };
+    let startup_worker_threads = if logical_cores <= 4 { 1 } else { 0 };
+
+    let json = serde_json::json!({
+        "configVersion": 15,
+        "reloadOptimizerEnabled": true,
+        "optimizationMemoryMiB": opt_mem_mib,
+        "largeAtlasFixerEnabled": true,
+        "loaderIndexEnabled": true,
+        "loadingStatusOverlayEnabled": true,
+        "loadingScreenFadeOutDisabled": true,
+        "modelUvTransparencyClampEnabled": true,
+        "fontPrepareProviderSelectionEnabled": true,
+        "cpuMipPreparationEnabled": true,
+        "atlasDecodeBatchingEnabled": true,
+        "modelParseBatchingEnabled": true,
+        "modelAdaptiveBatchingEnabled": true,
+        "modelDuplicateParseCacheEnabled": true,
+        "atlasRetryEnabled": true,
+        "startupOptimizerEnabled": true,
+        "startupStatusOverlayEnabled": true,
+        "startupExecutorTuningEnabled": true,
+        "startupWorkerThreads": startup_worker_threads,
+        "startupThreadPriority": 4,
+        "startupAsyncDataParsingEnabled": true,
+        "startupAsyncFontAtlasEnabled": true,
+        "startupAsyncClassScanEnabled": false
+    });
+
+    serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".into())
+}
+
+/// Builds `config/dynamic_fps.json`.
+pub fn build_dynamic_fps_json() -> String {
+    let json = serde_json::json!({
+        "enabled": true,
+        "download_natives": false,
+        "idle": {
+            "timeout": 180
+        },
+        "states": {
+            "hovered": {
+                "frame_rate_target": 15
+            },
+            "unfocused": {
+                "frame_rate_target": 1,
+                "graphics_state": "minimal"
+            },
+            "invisible": {
+                "frame_rate_target": 0,
+                "graphics_state": "minimal"
+            },
+            "abandoned": {
+                "frame_rate_target": 5,
+                "graphics_state": "minimal"
+            }
+        }
+    });
+
+    serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".into())
+}
+
+/// Builds `config/lithium.properties` disabling server-only mixins on multiplayer clients.
+pub fn build_lithium_properties() -> String {
+    "mixin.ai=false\n\
+     mixin.gen=false\n\
+     mixin.block.hopper=false\n\
+     mixin.block.redstone_wire=false\n\
+     mixin.world.chunk_ticking=false\n\
+     mixin.world.mob_spawning=false\n"
+        .to_string()
+}
+
+/// Builds `config/scalablelux.properties`.
+pub fn build_scalablelux_properties() -> String {
+    "parallelism=1\n".to_string()
+}
+
+/// Builds `config/debugify.json` (written on non-UltraLow tiers).
+pub fn build_debugify_json() -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "opt_out_updater": true
+    }))
+    .unwrap_or_else(|_| "{\"opt_out_updater\": true}".into())
+}
+
+/// Sets `keepLauncherOpen: false` in the Official Minecraft Launcher `launcher_settings.json`
+/// so the 250-350 MB Chromium/CEF launcher closes cleanly while Minecraft runs.
+pub fn apply_launcher_settings_cef_fix(
+    mc_dir: &Path,
+    paths: &AppPaths,
+    backup_state: &mut BackupState,
+) -> Result<bool, PresetError> {
+    let settings_path = mc_dir.join("launcher_settings.json");
+    let has_official_profiles = mc_dir.join("launcher_profiles.json").exists();
+    if !settings_path.exists() && !has_official_profiles {
+        return Ok(false);
+    }
+
+    let settings_bak = paths.backup_file_slot("mc_launcher_settings", &settings_path);
+    backup_state
+        .backup_file_once("mc_launcher_settings_json", &settings_path, &settings_bak)
+        .map_err(|e| PresetError::Io(e.to_string()))?;
+
+    let mut root: Value = if settings_path.exists() {
+        fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .filter(|v: &Value| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert("keepLauncherOpen".into(), Value::Bool(false));
+    }
+
+    let formatted =
+        serde_json::to_string_pretty(&root).map_err(|e| PresetError::Io(e.to_string()))?;
+    fs::write(&settings_path, formatted).map_err(|e| PresetError::Io(e.to_string()))?;
+    Ok(true)
+}
+
+fn write_backed_up_config(
+    path: &Path,
+    backup_key: &str,
+    backup_tag: &str,
+    content: &str,
+    paths: &AppPaths,
+    backup_state: &mut BackupState,
+) -> Result<(), PresetError> {
+    let bak = paths.backup_file_slot(backup_tag, path);
+    backup_state
+        .backup_file_once(backup_key, path, &bak)
+        .map_err(|e| PresetError::Io(e.to_string()))?;
+    fs::write(path, content).map_err(|e| PresetError::Io(e.to_string()))?;
+    Ok(())
+}
+
+pub fn apply_minecraft_presets_for_system(
     mc_dir: &Path,
     tier: PresetTier,
+    total_ram_mb: u64,
+    logical_cores: usize,
     paths: &AppPaths,
     backup_state: &mut BackupState,
 ) -> Result<String, PresetError> {
@@ -158,62 +567,303 @@ pub fn apply_minecraft_presets(
         .map_err(|e| PresetError::Io(e.to_string()))?;
 
     let existing_options = fs::read_to_string(&options_path).unwrap_or_default();
-    let merged = merge_options_txt(&existing_options, tier);
+    let res = detect_ultralow_fullscreen_resolution();
+    let merged = merge_options_txt_with_resolution(&existing_options, tier, &res);
     fs::write(&options_path, merged).map_err(|e| PresetError::Io(e.to_string()))?;
+
+    let _ = apply_launcher_settings_cef_fix(mc_dir, paths, backup_state)?;
 
     let config_dir = mc_dir.join("config");
     fs::create_dir_all(&config_dir).map_err(|e| PresetError::Io(e.to_string()))?;
-    let sodium_path = config_dir.join("sodium-options.json");
-    let sodium_bak = paths.backup_file_slot("mc_sodium", &sodium_path);
-    backup_state
-        .backup_file_once("mc_sodium_options", &sodium_path, &sodium_bak)
-        .map_err(|e| PresetError::Io(e.to_string()))?;
 
-    let sodium_json = build_sodium_options_json(tier);
-    fs::write(&sodium_path, sodium_json).map_err(|e| PresetError::Io(e.to_string()))?;
+    write_backed_up_config(
+        &config_dir.join("sodium-options.json"),
+        "mc_sodium_options",
+        "mc_sodium",
+        &build_sodium_options_json(tier, logical_cores),
+        paths,
+        backup_state,
+    )?;
+    write_backed_up_config(
+        &config_dir.join("sodium-extra-options.json"),
+        "mc_sodium_extra_options",
+        "mc_sodium_extra",
+        &build_sodium_extra_options_json(),
+        paths,
+        backup_state,
+    )?;
+    write_backed_up_config(
+        &config_dir.join("moreculling.toml"),
+        "mc_moreculling_toml",
+        "mc_moreculling",
+        &build_moreculling_toml(tier),
+        paths,
+        backup_state,
+    )?;
+    write_backed_up_config(
+        &config_dir.join("modernfix-mixins.properties"),
+        "mc_modernfix_props",
+        "mc_modernfix",
+        &build_modernfix_properties(),
+        paths,
+        backup_state,
+    )?;
+    write_backed_up_config(
+        &config_dir.join("crppackoptimizer.json"),
+        "mc_crppackoptimizer_json",
+        "mc_crppack",
+        &build_crppackoptimizer_json(tier, total_ram_mb, logical_cores),
+        paths,
+        backup_state,
+    )?;
+    write_backed_up_config(
+        &config_dir.join("dynamic_fps.json"),
+        "mc_dynamic_fps_json",
+        "mc_dynamic_fps",
+        &build_dynamic_fps_json(),
+        paths,
+        backup_state,
+    )?;
+    write_backed_up_config(
+        &config_dir.join("lithium.properties"),
+        "mc_lithium_props",
+        "mc_lithium",
+        &build_lithium_properties(),
+        paths,
+        backup_state,
+    )?;
+    write_backed_up_config(
+        &config_dir.join("scalablelux.properties"),
+        "mc_scalablelux_props",
+        "mc_scalablelux",
+        &build_scalablelux_properties(),
+        paths,
+        backup_state,
+    )?;
+
+    if tier != PresetTier::UltraLow {
+        write_backed_up_config(
+            &config_dir.join("debugify.json"),
+            "mc_debugify_json",
+            "mc_debugify",
+            &build_debugify_json(),
+            paths,
+            backup_state,
+        )?;
+    }
 
     Ok(format!(
-        "Preseturile '{}' ({} chunks) au fost aplicate in options.txt si config/sodium-options.json (backup salvat).",
+        "Presetul '{}' ({} chunks) și configurările modurilor (Sodium, Sodium Extra, More Culling, ModernFix, CRP Pack Optimizer, Dynamic FPS, Lithium, ScalableLux) au fost aplicate cu backup automat.",
         tier.label_ro(),
         tier.render_distance()
     ))
 }
 
+pub fn apply_minecraft_presets(
+    mc_dir: &Path,
+    tier: PresetTier,
+    paths: &AppPaths,
+    backup_state: &mut BackupState,
+) -> Result<String, PresetError> {
+    let (default_ram, default_cores) = match tier {
+        PresetTier::UltraLow => (4_096, 4),
+        PresetTier::LowEnd => (8_192, 4),
+        PresetTier::Balanced => (16_384, 8),
+        PresetTier::HighEnd => (32_768, 12),
+    };
+    apply_minecraft_presets_for_system(mc_dir, tier, default_ram, default_cores, paths, backup_state)
+}
+
+const PRESET_BACKUP_KEYS: &[&str] = &[
+    "mc_options_txt",
+    "mc_launcher_settings_json",
+    "mc_sodium_options",
+    "mc_sodium_extra_options",
+    "mc_moreculling_toml",
+    "mc_modernfix_props",
+    "mc_crppackoptimizer_json",
+    "mc_dynamic_fps_json",
+    "mc_lithium_props",
+    "mc_scalablelux_props",
+    "mc_debugify_json",
+];
+
 pub fn restore_minecraft_presets(backup_state: &mut BackupState) -> Result<String, PresetError> {
-    let a = backup_state
-        .restore_file("mc_options_txt")
-        .map_err(|e| PresetError::Io(e.to_string()))?;
-    let b = backup_state
-        .restore_file("mc_sodium_options")
-        .map_err(|e| PresetError::Io(e.to_string()))?;
-    if a || b {
-        Ok("Fisierele options.txt si sodium-options.json au fost restaurate la versiunea originala.".into())
+    let mut restored_any = false;
+    for key in PRESET_BACKUP_KEYS {
+        if backup_state
+            .restore_file(key)
+            .map_err(|e| PresetError::Io(e.to_string()))?
+        {
+            restored_any = true;
+        }
+    }
+    if restored_any {
+        Ok("Fișierele options.txt, launcher_settings.json și configurările modurilor au fost restaurate la versiunea originală.".into())
     } else {
-        Ok("Nu exista backup-uri de preseturi Minecraft de restaurat.".into())
+        Ok("Nu există backup-uri de preseturi Minecraft de restaurat.".into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::{GpuAdapter, HybridCpuLayout};
     use tempfile::tempdir;
 
+    fn mock_sys_for_preset(ram_mb: u64, cpu: &str, gpu: &str, dev_id: Option<&str>, is_igpu: bool) -> SystemInfo {
+        let vendor = GpuVendor::from_model_name(gpu);
+        SystemInfo {
+            os_name: "Windows 10".into(),
+            os_build: "19045".into(),
+            cpu_model: cpu.into(),
+            logical_cores: 4,
+            physical_cores: 4,
+            hybrid_cpu: HybridCpuLayout::from_cpu_sets(&[(0, 0), (1, 0), (2, 0), (3, 0)]),
+            total_ram_mb: ram_mb,
+            available_ram_mb: ram_mb / 2,
+            gpu_model: gpu.into(),
+            gpu_vendor: vendor,
+            gpu_vram_mb: 512,
+            gpu_driver_version: String::new(),
+            gpus: vec![GpuAdapter {
+                name: gpu.into(),
+                vendor,
+                vram_mb: 512,
+                driver_version: String::new(),
+                driver_date: String::new(),
+                pci_vendor_id: Some("8086".into()),
+                pci_device_id: dev_id.map(str::to_string),
+                is_integrated: is_igpu,
+            }],
+            has_touchscreen: false,
+            is_admin: true,
+            hwid: "a".repeat(64),
+        }
+    }
+
     #[test]
-    fn presets_never_use_unplayable_render_distance() {
-        for tier in PresetTier::ALL {
+    fn presets_render_distances_match_tiers() {
+        assert_eq!(PresetTier::UltraLow.render_distance(), 4);
+        assert_eq!(PresetTier::UltraLow.simulation_distance(), 4);
+        for tier in [PresetTier::LowEnd, PresetTier::Balanced, PresetTier::HighEnd] {
             assert!(tier.render_distance() >= 8);
             assert!(tier.render_distance() <= 12);
         }
     }
 
     #[test]
-    fn merge_options_txt_preserves_user_keybinds_and_lang() {
+    fn auto_selects_ultralow_on_4gb_or_bay_trail_igpu() {
+        let ram4 = mock_sys_for_preset(4096, "Intel Core i3-8130U", "Intel(R) UHD Graphics 620", Some("5917"), true);
+        assert_eq!(recommended_preset_for_system(&ram4), PresetTier::UltraLow);
+
+        let bay_trail = mock_sys_for_preset(8192, "Intel(R) Pentium(R) CPU N3540", "Intel(R) HD Graphics", Some("0F31"), true);
+        assert_eq!(recommended_preset_for_system(&bay_trail), PresetTier::UltraLow);
+
+        let mid = mock_sys_for_preset(16384, "Intel Core i5-12450HX", "NVIDIA GeForce RTX 3050", Some("25A2"), false);
+        assert_eq!(recommended_preset_for_system(&mid), PresetTier::Balanced);
+    }
+
+    #[test]
+    fn merge_options_txt_preserves_user_keybinds_and_writes_version_5023() {
         let original = "lang:ro_ro\nkey_key.jump:key.keyboard.space\nrenderDistance:20\n";
         let merged = merge_options_txt(original, PresetTier::Balanced);
+        assert!(merged.contains("version:5023\n"));
+        assert!(merged.contains("tutorialStep:none\n"));
         assert!(merged.contains("lang:ro_ro\n"));
         assert!(merged.contains("key_key.jump:key.keyboard.space\n"));
         assert!(merged.contains("renderDistance:10\n"));
         assert!(!merged.contains("renderDistance:20"));
+
+        let ultra = merge_options_txt(original, PresetTier::UltraLow);
+        assert!(ultra.contains("version:5023\n"));
+        assert!(ultra.contains("renderDistance:4\n"));
+        assert!(ultra.contains("simulationDistance:4\n"));
+        assert!(ultra.contains("ao:false\n"));
+        assert!(ultra.contains("mipmapLevels:0\n"));
+        assert!(ultra.contains("textureFiltering:0\n"));
+        assert!(ultra.contains("maxAnisotropyBit:0\n"));
+        assert!(ultra.contains("improvedTransparency:false\n"));
+        assert!(ultra.contains("renderClouds:\"false\"\n"));
+        assert!(ultra.contains("particles:2\n"));
+        assert!(ultra.contains("biomeBlendRadius:0\n"));
+        assert!(ultra.contains("entityDistanceScaling:0.5\n"));
+        assert!(ultra.contains("entityShadows:false\n"));
+        assert!(ultra.contains("menuBackgroundBlurriness:0\n"));
+        assert!(ultra.contains("glintStrength:0.0\n"));
+        assert!(ultra.contains("maxFps:60\n"));
+        assert!(ultra.contains("fullscreen:true\n"));
+        assert!(ultra.contains("fullscreenResolution:\"1024x576\"\n"));
+    }
+
+    #[test]
+    fn sodium_options_uses_verified_0_9_4_schema_without_dead_keys() {
+        let raw = build_sodium_options_json(PresetTier::UltraLow, 4);
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["quality"]["hidden_fluid_culling"], true);
+        assert_eq!(parsed["quality"]["improved_fluid_shaping"], false);
+        assert_eq!(parsed["quality"]["use_closest_point_entity_sort"], false);
+        assert_eq!(parsed["quality"]["pixel_filtering_mode"], "NEAREST");
+        assert_eq!(parsed["performance"]["chunk_builder_threads"], 1);
+        assert_eq!(parsed["performance"]["chunk_build_defer_mode"], "ALWAYS");
+        assert_eq!(parsed["performance"]["use_spherical_render_fog"], true);
+        assert_eq!(parsed["performance"]["quad_splitting_mode"], "OFF");
+        assert_eq!(parsed["advanced"]["enable_memory_tracing"], false);
+        assert_eq!(parsed["debug"]["terrain_sorting_enabled"], true);
+        // Ensure dead Sodium 0.6 keys are gone
+        assert!(parsed["quality"]["cloud_quality"].is_null());
+        assert!(parsed["performance"]["always_defer_chunk_updates_v2"].is_null());
+
+        let high: Value =
+            serde_json::from_str(&build_sodium_options_json(PresetTier::HighEnd, 12)).unwrap();
+        assert_eq!(high["performance"]["chunk_builder_threads"], 0);
+        assert_eq!(high["performance"]["use_spherical_render_fog"], false);
+        assert_eq!(high["performance"]["quad_splitting_mode"], "SAFE");
+    }
+
+    #[test]
+    fn mod_configs_contain_expected_keys_and_safe_modernfix() {
+        let mfix = build_modernfix_properties();
+        assert!(mfix.contains("mixin.perf.clear_mixin_classinfo=true"));
+        assert!(mfix.contains("mixin.perf.compact_entity_models=true"));
+        assert!(mfix.contains("mixin.perf.dynamic_languages=true"));
+        assert!(!mfix.contains("deduplicate_location"));
+        assert!(!mfix.contains("dynamic_entity_renderers"));
+
+        let mc_ultra = build_moreculling_toml(PresetTier::UltraLow);
+        assert!(mc_ultra.contains("leavesCullingMode = \"FAST\""));
+        assert!(mc_ultra.contains("itemFrameLODRange = 32"));
+        assert!(mc_ultra.contains("signTextCulling = true"));
+        assert!(mc_ultra.contains("rainCulling = true"));
+
+        let crp_ultra: Value =
+            serde_json::from_str(&build_crppackoptimizer_json(PresetTier::UltraLow, 4096, 4))
+                .unwrap();
+        assert_eq!(crp_ultra["configVersion"], 15);
+        assert_eq!(crp_ultra["optimizationMemoryMiB"], 64);
+        assert_eq!(crp_ultra["startupWorkerThreads"], 1);
+        assert_eq!(crp_ultra["startupAsyncClassScanEnabled"], false);
+
+        let crp_high: Value =
+            serde_json::from_str(&build_crppackoptimizer_json(PresetTier::Balanced, 16384, 8))
+                .unwrap();
+        assert_eq!(crp_high["optimizationMemoryMiB"], 128);
+        assert_eq!(crp_high["startupWorkerThreads"], 0);
+
+        let dfps: Value = serde_json::from_str(&build_dynamic_fps_json()).unwrap();
+        assert_eq!(dfps["download_natives"], false);
+        assert_eq!(dfps["idle"]["timeout"], 180);
+        assert_eq!(dfps["states"]["hovered"]["frame_rate_target"], 15);
+        assert_eq!(dfps["states"]["unfocused"]["frame_rate_target"], 1);
+        assert_eq!(dfps["states"]["invisible"]["frame_rate_target"], 0);
+        assert_eq!(dfps["states"]["abandoned"]["frame_rate_target"], 5);
+
+        let se: Value = serde_json::from_str(&build_sodium_extra_options_json()).unwrap();
+        assert_eq!(se["animation_settings"]["animation"], true);
+        assert_eq!(se["animation_settings"]["water"], false);
+        assert_eq!(se["particle_settings"]["particles"], true);
+        assert_eq!(se["particle_settings"]["rain_splash"], false);
+        assert_eq!(se["extra_settings"]["prevent_shaders"], false);
     }
 
     #[test]
@@ -222,19 +872,50 @@ mod tests {
         let mc_dir = dir.path().join(".minecraft");
         fs::create_dir_all(&mc_dir).unwrap();
         fs::write(mc_dir.join("options.txt"), "lang:ro_ro\nrenderDistance:16\n").unwrap();
+        fs::write(
+            mc_dir.join("launcher_settings.json"),
+            r#"{"keepLauncherOpen":true,"locale":"ro-ro"}"#,
+        )
+        .unwrap();
 
         let paths = AppPaths::from_root(dir.path().join("app"));
         paths.ensure_dirs().unwrap();
         let mut state = BackupState::default();
 
-        apply_minecraft_presets(&mc_dir, PresetTier::LowEnd, &paths, &mut state).unwrap();
+        apply_minecraft_presets_for_system(&mc_dir, PresetTier::LowEnd, 8192, 4, &paths, &mut state)
+            .unwrap();
         let after = fs::read_to_string(mc_dir.join("options.txt")).unwrap();
         assert!(after.contains("renderDistance:8"));
-        assert!(mc_dir.join("config/sodium-options.json").exists());
+        assert!(after.contains("version:5023"));
+        let ls: Value =
+            serde_json::from_str(&fs::read_to_string(mc_dir.join("launcher_settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(ls["keepLauncherOpen"], false);
+        assert_eq!(ls["locale"], "ro-ro");
+
+        for rel in [
+            "config/sodium-options.json",
+            "config/sodium-extra-options.json",
+            "config/moreculling.toml",
+            "config/modernfix-mixins.properties",
+            "config/crppackoptimizer.json",
+            "config/dynamic_fps.json",
+            "config/lithium.properties",
+            "config/scalablelux.properties",
+            "config/debugify.json",
+        ] {
+            assert!(mc_dir.join(rel).exists(), "Missing {}", rel);
+        }
 
         restore_minecraft_presets(&mut state).unwrap();
         let restored = fs::read_to_string(mc_dir.join("options.txt")).unwrap();
         assert_eq!(restored, "lang:ro_ro\nrenderDistance:16\n");
+        let ls_restored: Value =
+            serde_json::from_str(&fs::read_to_string(mc_dir.join("launcher_settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(ls_restored["keepLauncherOpen"], true);
         assert!(!mc_dir.join("config/sodium-options.json").exists());
+        assert!(!mc_dir.join("config/moreculling.toml").exists());
+        assert!(!mc_dir.join("config/debugify.json").exists());
     }
 }

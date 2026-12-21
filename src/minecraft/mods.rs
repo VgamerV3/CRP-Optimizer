@@ -54,12 +54,25 @@ pub fn is_mod_blocked(slug_or_name: &str) -> bool {
 }
 
 /// Returns the 20 verified Fabric 26.3 performance mods with pinned official URLs and
-/// SHA-256 / SHA-512 checksums. On laptops with <= 6 GB RAM, C2ME is unchecked by default
-/// to save memory while staying freely toggleable.
+/// SHA-256 / SHA-512 checksums. On Ultra-Low systems (<= 4.5 GB RAM), non-essential UI/helper
+/// mods (`debugify`, `modmenu`, `reeses-sodium-options`, `language-reload`) are unchecked by
+/// default to save RAM while staying freely toggleable.
 pub fn curated_mods_for_system(total_ram_mb: u64) -> Vec<CuratedMod> {
-    let low_ram = total_ram_mb <= 6_144;
+    let ultra_low = total_ram_mb <= 4_608;
     let mut mods = default_curated_mods();
-    if low_ram {
+    if ultra_low {
+        for m in &mut mods {
+            if m.optional_low_ram {
+                m.enabled = false;
+            }
+        }
+    }
+    mods
+}
+
+pub fn curated_mods_for_ultra_low(ultra_low: bool) -> Vec<CuratedMod> {
+    let mut mods = default_curated_mods();
+    if ultra_low {
         for m in &mut mods {
             if m.optional_low_ram {
                 m.enabled = false;
@@ -123,12 +136,12 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
             slug: "reeses-sodium-options".into(),
             display_name: "Reese's Sodium Options".into(),
             version_label: "mc26.3-2.2.7-beta.2".into(),
-            description_ro: "Interfață video mai curată și rapidă pentru setările Sodium.".into(),
+            description_ro: "Interfață video mai curată și rapidă pentru setările Sodium (debifat pe Ultra-Low <= 4.5 GB RAM).".into(),
             filename: "reeses-sodium-options-fabric-2.2.7-beta.2+mc26.3.jar".into(),
             download_url: "https://cdn.modrinth.com/data/Bh37bMuy/versions/TQxm7PK0/reeses-sodium-options-fabric-2.2.7-beta.2%2Bmc26.3.jar".into(),
             sha256: "56ede6cda4e1ae4099c604916db619e9e45e355f867c2661a828aee3af26627f".into(),
             sha512: "b64a56ce6411be4290ce3ddee7cb8a898f1ab4003ce78b329239d39d0e38ce118b006875b4af0f158d95d26d64692ff1fa9be0ad4e009ed167334efb8644b8a7".into(),
-            optional_low_ram: false,
+            optional_low_ram: true,
             enabled: true,
         },
         CuratedMod {
@@ -219,12 +232,12 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
             slug: "debugify".into(),
             display_name: "Debugify".into(),
             version_label: "26.3.0.0".into(),
-            description_ro: "Corectează bug-uri cunoscute de performanță și stabilitate din clientul Minecraft 26.3.".into(),
+            description_ro: "Corectează bug-uri cunoscute de performanță și stabilitate din clientul Minecraft 26.3 (debifat pe Ultra-Low <= 4.5 GB RAM).".into(),
             filename: "debugify-26.3.0.0.jar".into(),
             download_url: "https://cdn.modrinth.com/data/QwxR6Gcd/versions/FMaS2nZn/debugify-26.3.0.0.jar".into(),
             sha256: "88c86804997207a6438782fe4d42467cc797bec7de6e6a051cf8e2026a828f63".into(),
             sha512: "921a2f31531990df93af4099cd7bece26886b7fc38021642ae32032e435b8686a0ee208dba4eb1ed0057e6e0b3332f990fb77778781afccfe0e52d28dfb07c26".into(),
-            optional_low_ram: false,
+            optional_low_ram: true,
             enabled: true,
         },
         CuratedMod {
@@ -240,15 +253,27 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
             enabled: true,
         },
         CuratedMod {
-            slug: "c2me-fabric".into(),
-            display_name: "C2ME (Chunk Engine)".into(),
-            version_label: "0.4.2-alpha.0.126+26.3".into(),
-            description_ro: "Accelerează încărcarea chunk-urilor multi-core (opțional pe laptopuri cu 4 GB RAM pentru a economisi ~40 MB).".into(),
-            filename: "c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/VSNURh3q/versions/uJXIGMNg/c2me-fabric-mc26.3-0.4.2-alpha.0.126.jar".into(),
-            sha256: "1e86ebcb7faf27103d1b7dc796c0b1254c0e9fa896789a746e156ce16fa01afe".into(),
-            sha512: "7667ed154f2115ea8076e0a25c5850f8224c4cbe0e899f236f1cc0528a772fdb9bd0c870f065af973fcfe39ddcb1f90464cdf1ad9e2c84a30e7e5e08e730fec5".into(),
-            optional_low_ram: true,
+            slug: "ixeris".into(),
+            display_name: "Ixeris".into(),
+            version_label: "4.7.1+26.3-fabric".into(),
+            description_ro: "Mută procesarea evenimentelor ferestrei GLFW pe un fir separat pentru input mai fluid și mai puține micro-blocaje.".into(),
+            filename: "Ixeris-4.7.1+26.3-fabric.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/p8RJPJIC/versions/YamXTvZD/Ixeris-4.7.1%2B26.3-fabric.jar".into(),
+            sha256: "6c2cfb4744565f5de32b0faa90147c38d404bff18923666a7510257500a6ba55".into(),
+            sha512: "3843070940d7ff382fbc609ae4e9a27dd35352d77abfb1c10767247187ef2b31044c44587c466f3323b7f102b83c5762fa449df81356b35a6b575116ac8b684b".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "rsls".into(),
+            display_name: "Raise Sound Limit Simplified".into(),
+            version_label: "1.4.1".into(),
+            description_ro: "Previne tăierea sunetelor și blocajele motorului audio OpenAL în zone aglomerate pe server.".into(),
+            filename: "rsls-1.4.1.jar".into(),
+            download_url: "https://cdn.modrinth.com/data/SKW62Pht/versions/J12JO5WB/rsls-1.4.1.jar".into(),
+            sha256: "1bfcc44cb14189e74f193b34cfc8fbcb2b4962f2e7a17b1237f5bbcd599582fc".into(),
+            sha512: "52b1ad222773f5b95389aa26975517f699333e341ca7982be938e5fca215a9ad69dc1a9cf01b60afb69afe45485734e7d524caa813bbf0ed966c59c6655c81be".into(),
+            optional_low_ram: false,
             enabled: true,
         },
         CuratedMod {
@@ -267,19 +292,19 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
             slug: "language-reload".into(),
             display_name: "Language Reload".into(),
             version_label: "1.7.8+26.3".into(),
-            description_ro: "Schimbă limba jocului instantaneu fără să reîncarce tot pachetul de texturi.".into(),
+            description_ro: "Schimbă limba jocului instantaneu fără să reîncarce tot pachetul de texturi (debifat pe Ultra-Low <= 4.5 GB RAM).".into(),
             filename: "language-reload-1.7.8+26.3.jar".into(),
             download_url: "https://cdn.modrinth.com/data/uLbm7CG6/versions/QVn4cccd/language-reload-1.7.8%2B26.3.jar".into(),
             sha256: "b40ae2cc0e06f222ef30ef3d3d9fb54d31c6ab137d650c3734609c4317b98986".into(),
             sha512: "6366596875e9fa33b6b8119d08e5c18f3514662e319a735cedc8addb00bff4cf3179f3a33533b2070c1ddd776f23e6a5f22b69d0da0589f3091f0db9eead1d43".into(),
-            optional_low_ram: false,
+            optional_low_ram: true,
             enabled: true,
         },
         CuratedMod {
             slug: "cloth-config".into(),
             display_name: "Cloth Config API".into(),
             version_label: "26.3.161+fabric".into(),
-            description_ro: "Dependință standard pentru meniurile de configurare ale modurilor.".into(),
+            description_ro: "Dependință necesară pentru More Culling și meniurile de configurare ale modurilor.".into(),
             filename: "cloth-config-fabric-26.3.161.jar".into(),
             download_url: "https://cdn.modrinth.com/data/9s6osm5g/versions/x10ElkQ0/cloth-config-fabric-26.3.161.jar".into(),
             sha256: "fcc63f434593d996c601402e019476014ed9e7562acefd27f764ead740aef4a4".into(),
@@ -291,24 +316,12 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
             slug: "modmenu".into(),
             display_name: "Mod Menu".into(),
             version_label: "21.0.2".into(),
-            description_ro: "Adaugă meniul de vizualizare și configurare a modurilor instalate.".into(),
+            description_ro: "Adaugă meniul de vizualizare și configurare a modurilor instalate (debifat pe Ultra-Low <= 4.5 GB RAM).".into(),
             filename: "modmenu-21.0.2.jar".into(),
             download_url: "https://cdn.modrinth.com/data/mOgUt4GM/versions/Gu63yAGP/modmenu-21.0.2.jar".into(),
             sha256: "2c2d1f85f74658f550bf8940ff6625ae529a9dd9a780a2dde1149dc3832d16ef".into(),
             sha512: "981670d772d33c463f817d7c93b2197ff3aad482a891795c12ce1d58f9415df436844f6ac8ebad48c15ec450e52c35964dd303aef8bcd53ff773104e0760688d".into(),
-            optional_low_ram: false,
-            enabled: true,
-        },
-        CuratedMod {
-            slug: "placeholder-api".into(),
-            display_name: "Text Placeholder API".into(),
-            version_label: "3.2.0+26.3".into(),
-            description_ro: "Dependință ușoară folosită de Mod Menu și interfețele Fabric.".into(),
-            filename: "placeholder-api-3.2.0+26.3.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/eXts2L7r/versions/lXytLqWj/placeholder-api-3.2.0%2B26.3.jar".into(),
-            sha256: "d9a5351b42a8d79cfc2e7f2a471472f9e4dff3b13874c8d420dbb93600b91a85".into(),
-            sha512: "eb2bb31e51068aad2581b7864ea7b11b1209ba1c2b27551cd5837d9b312b818b73bb47c06374b46b99b73401c62c6b6c115f702c55aed6afd467ad8ad6448de4".into(),
-            optional_low_ram: false,
+            optional_low_ram: true,
             enabled: true,
         },
     ]
@@ -471,6 +484,13 @@ mod tests {
     fn curated_mod_list_has_20_verified_mods_and_excludes_blocked() {
         let mods = default_curated_mods();
         assert_eq!(mods.len(), 20);
+        assert!(mods.iter().all(|m| m.slug != "c2me-fabric"));
+        assert!(mods.iter().all(|m| m.slug != "placeholder-api"));
+        assert!(mods.iter().any(|m| m.slug == "ixeris"));
+        assert!(mods.iter().any(|m| m.slug == "rsls"));
+        assert!(mods.iter().any(|m| m.slug == "cloth-config"));
+        assert!(mods.iter().any(|m| m.slug == "fabric-api"));
+        assert!(mods.iter().any(|m| m.slug == "scalablelux"));
         for m in &mods {
             assert!(!is_mod_blocked(&m.slug), "Blocked mod present: {}", m.slug);
             assert!(
@@ -498,20 +518,24 @@ mod tests {
     }
 
     #[test]
-    fn c2me_is_unchecked_by_default_on_4gb_laptops() {
+    fn ultra_low_profile_disables_optional_ui_mods_and_keeps_core_deps() {
         let low_ram_mods = curated_mods_for_system(4096);
-        let c2me_low = low_ram_mods
-            .iter()
-            .find(|m| m.slug == "c2me-fabric")
-            .unwrap();
-        assert!(!c2me_low.enabled);
+        for dropped in [
+            "debugify",
+            "modmenu",
+            "reeses-sodium-options",
+            "language-reload",
+        ] {
+            let m = low_ram_mods.iter().find(|m| m.slug == dropped).unwrap();
+            assert!(!m.enabled, "{} should be disabled on <= 4.5 GB", dropped);
+        }
+        for kept in ["cloth-config", "fabric-api", "scalablelux", "ixeris", "rsls"] {
+            let m = low_ram_mods.iter().find(|m| m.slug == kept).unwrap();
+            assert!(m.enabled, "{} must stay enabled on UltraLow", kept);
+        }
 
         let high_ram_mods = curated_mods_for_system(16384);
-        let c2me_high = high_ram_mods
-            .iter()
-            .find(|m| m.slug == "c2me-fabric")
-            .unwrap();
-        assert!(c2me_high.enabled);
+        assert!(high_ram_mods.iter().all(|m| m.enabled));
     }
 
     #[test]
