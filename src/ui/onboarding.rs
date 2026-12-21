@@ -762,7 +762,7 @@ fn render_step_3_minecraft(ui: &mut Ui) {
     ui.label(
         RichText::new(
             format!(
-                "Instalarea pregătește Java 25, Fabric {} (MC {}) și 21 de moduri verificate pentru Cartier RP. Apoi deschizi launcher-ul tău și pornești 'crpoptimizer'. Tastele și limba ta rămân neschimbate.",
+                "Instalarea pregătește Java 25, Fabric {} (MC {}) și 20 de moduri verificate pentru Cartier RP. Apoi deschizi launcher-ul tău și pornești 'crpoptimizer'. Tastele și limba ta rămân neschimbate.",
                 TARGET_FABRIC_LOADER, TARGET_MC_VERSION
             ),
         )

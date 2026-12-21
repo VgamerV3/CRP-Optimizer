@@ -25,6 +25,7 @@ pub const BLOCKED_MOD_SLUGS: &[&str] = &[
     "c2me",
     "c2me-fabric",
     "placeholder-api",
+    "ixeris",
 ];
 
 #[derive(Debug, Error)]
@@ -60,7 +61,7 @@ pub fn is_mod_blocked(slug_or_name: &str) -> bool {
         .any(|blocked| lower == *blocked || lower.contains(blocked))
 }
 
-/// Returns the 21 verified Fabric 26.3 performance mods with pinned official URLs and
+/// Returns the 20 verified Fabric 26.3 performance mods with pinned official URLs and
 /// SHA-256 / SHA-512 checksums. On Ultra-Low systems (<= 4.5 GB RAM), non-essential UI/helper
 /// mods (`debugify`, `modmenu`, `reeses-sodium-options`, `language-reload`) are unchecked by
 /// default to save RAM while staying freely toggleable.
@@ -268,18 +269,6 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
             download_url: "https://cdn.modrinth.com/data/Ps1zyz6x/versions/Rk0njkTn/ScalableLux-fabric-mc26.3-0.3.0-alpha.0.7-all.jar".into(),
             sha256: "d9f1f3d07fb6b62203e2105a33da9624776e88d50864dc6c43dcc1cac1e0f0ab".into(),
             sha512: "22a176c9ef8b939b5692fb820e7b2f051fe8d35be3799aa27f352ffb24e3320db1463bcf5dce970d0e8a0d3cf09b7cf200b78476fb81556cb6c35f157bc616af".into(),
-            optional_low_ram: false,
-            enabled: true,
-        },
-        CuratedMod {
-            slug: "ixeris".into(),
-            display_name: "Ixeris".into(),
-            version_label: "4.7.1+26.3-fabric".into(),
-            description_ro: "Mută procesarea evenimentelor ferestrei GLFW pe un fir separat pentru input mai fluid și mai puține micro-blocaje.".into(),
-            filename: "Ixeris-4.7.1+26.3-fabric.jar".into(),
-            download_url: "https://cdn.modrinth.com/data/p8RJPJIC/versions/YamXTvZD/Ixeris-4.7.1%2B26.3-fabric.jar".into(),
-            sha256: "6c2cfb4744565f5de32b0faa90147c38d404bff18923666a7510257500a6ba55".into(),
-            sha512: "3843070940d7ff382fbc609ae4e9a27dd35352d77abfb1c10767247187ef2b31044c44587c466f3323b7f102b83c5762fa449df81356b35a6b575116ac8b684b".into(),
             optional_low_ram: false,
             enabled: true,
         },
@@ -982,11 +971,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn curated_mod_list_has_21_verified_mods_and_excludes_blocked() {
+    fn curated_mod_list_has_20_verified_mods_and_excludes_blocked() {
         let mods = default_curated_mods();
-        assert_eq!(mods.len(), 21);
+        assert_eq!(mods.len(), 20);
         assert!(mods.iter().all(|m| m.slug != "c2me-fabric"));
         assert!(mods.iter().all(|m| m.slug != "placeholder-api"));
+        assert!(mods.iter().all(|m| m.slug != "ixeris"));
         let crp = mods.iter().find(|m| m.slug == "crppackoptimizer").unwrap();
         assert_eq!(crp.version_label, "1.4.6");
         assert_eq!(crp.filename, "crppackoptimizer-1.4.6.jar");
@@ -1001,7 +991,6 @@ mod tests {
             fb.sha256,
             "cd631a3427e33a9777c510ce1e38d4096f7b891cc910eeebf420f5a0c8b38162"
         );
-        assert!(mods.iter().any(|m| m.slug == "ixeris"));
         assert!(mods.iter().any(|m| m.slug == "rsls"));
         assert!(mods.iter().any(|m| m.slug == "cloth-config"));
         assert!(mods.iter().any(|m| m.slug == "fabric-api"));
@@ -1030,6 +1019,8 @@ mod tests {
         assert!(is_mod_blocked("immediatelyfast-1.3.0.jar"));
         assert!(is_mod_blocked("entityculling"));
         assert!(is_mod_blocked("EntityCulling-fabric.jar"));
+        assert!(is_mod_blocked("ixeris"));
+        assert!(is_mod_blocked("Ixeris-4.7.1+26.3-fabric.jar"));
     }
 
     #[test]
@@ -1050,7 +1041,6 @@ mod tests {
             "cloth-config",
             "fabric-api",
             "scalablelux",
-            "ixeris",
             "rsls",
         ] {
             let m = low_ram_mods.iter().find(|m| m.slug == kept).unwrap();
@@ -1101,6 +1091,7 @@ mod tests {
         fs::write(mods_dir.join("crppackoptimizer-1.4.0.jar"), b"old_crp").unwrap();
         fs::write(mods_dir.join("c2me-fabric-0.3.0.jar"), b"old_c2me").unwrap();
         fs::write(mods_dir.join("immediatelyfast-1.3.0.jar"), b"blocked").unwrap();
+        fs::write(mods_dir.join("Ixeris-4.7.1+26.3-fabric.jar"), b"old_ixeris").unwrap();
         fs::write(mods_dir.join("old-retired-mod.jar"), b"retired").unwrap();
         fs::write(mods_dir.join("my-custom-minimap.jar"), b"user_mod").unwrap();
 
@@ -1131,6 +1122,7 @@ mod tests {
         assert!(status.to_remove.iter().any(|n| n == "crppackoptimizer-1.4.0.jar"));
         assert!(status.to_remove.iter().any(|n| n == "c2me-fabric-0.3.0.jar"));
         assert!(status.to_remove.iter().any(|n| n == "immediatelyfast-1.3.0.jar"));
+        assert!(status.to_remove.iter().any(|n| n == "Ixeris-4.7.1+26.3-fabric.jar"));
         assert!(status.to_remove.iter().any(|n| n == "old-retired-mod.jar"));
         assert!(!status.to_remove.iter().any(|n| n == "my-custom-minimap.jar"));
         assert!(status.summary_ro().contains("De sincronizat:"));
@@ -1142,7 +1134,7 @@ mod tests {
         let mods_dir = dir.path().join("mods");
         let manifest = ManagedModsManifest {
             schema_version: 1,
-            optimizer_version: "1.0.14".into(),
+            optimizer_version: "1.0.15".into(),
             managed_files: vec![ManagedModEntry {
                 slug: "fastboot26".into(),
                 filename: "fastboot26-1.0.3.jar".into(),

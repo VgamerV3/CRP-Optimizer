@@ -733,6 +733,30 @@ pub fn build_badoptimizations_txt() -> String {
         .to_string()
 }
 
+/// Ensures `config/badoptimizations.txt` disables `enable_entity_renderer_caching`
+/// when updating mods on an existing instance, without touching unrelated user settings.
+pub fn ensure_badoptimizations_compat(mc_dir: &Path) {
+    let config_dir = mc_dir.join("config");
+    if fs::create_dir_all(&config_dir).is_err() {
+        return;
+    }
+    let path = config_dir.join("badoptimizations.txt");
+    match fs::read_to_string(&path) {
+        Ok(existing) => {
+            if existing.contains("enable_entity_renderer_caching: true") {
+                let updated = existing.replace(
+                    "enable_entity_renderer_caching: true",
+                    "enable_entity_renderer_caching: false",
+                );
+                let _ = fs::write(&path, updated);
+            }
+        }
+        Err(_) => {
+            let _ = fs::write(&path, build_badoptimizations_txt());
+        }
+    }
+}
+
 /// Sets `keepLauncherOpen: false` in the Official Minecraft Launcher `launcher_settings.json`
 /// so the 250-350 MB Chromium/CEF launcher closes cleanly while Minecraft runs.
 pub fn apply_launcher_settings_cef_fix(
@@ -1285,5 +1309,26 @@ mod tests {
         let cfg = build_badoptimizations_txt();
         assert!(cfg.contains("enable_entity_renderer_caching: false"));
         assert!(cfg.contains("config_version: 6"));
+    }
+
+    #[test]
+    fn ensure_badoptimizations_compat_creates_and_patches_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config").join("badoptimizations.txt");
+
+        ensure_badoptimizations_compat(dir.path());
+        let created = fs::read_to_string(&cfg_path).unwrap();
+        assert!(created.contains("enable_entity_renderer_caching: false"));
+
+        fs::write(
+            &cfg_path,
+            "show_f3_text: false\nenable_entity_renderer_caching: true\nconfig_version: 6\n",
+        )
+        .unwrap();
+        ensure_badoptimizations_compat(dir.path());
+        let patched = fs::read_to_string(&cfg_path).unwrap();
+        assert!(patched.contains("show_f3_text: false"));
+        assert!(patched.contains("enable_entity_renderer_caching: false"));
+        assert!(!patched.contains("enable_entity_renderer_caching: true"));
     }
 }

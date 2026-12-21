@@ -1410,7 +1410,10 @@ impl OptimizerApp {
             let mut first_err: Option<String> = None;
             for dir in target_dirs {
                 match sync_curated_mods(&dir, &selected) {
-                    Ok(rep) => summaries.push(format!("{}: {}", dir.display(), rep.summary_ro())),
+                    Ok(rep) => {
+                        crate::minecraft::presets::ensure_badoptimizations_compat(&dir);
+                        summaries.push(format!("{}: {}", dir.display(), rep.summary_ro()));
+                    }
                     Err(e) => {
                         if first_err.is_none() {
                             first_err = Some(e.to_string());
@@ -2362,7 +2365,7 @@ impl OptimizerApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Pregătește PC-ul și Minecraft dintr-un singur click: backup automat, drivere video oficiale (NVIDIA / AMD / Intel), setări Windows sigure, Java 25, profilul 'crpoptimizer' (Fabric 26.3 + 21 de moduri), nivel grafic recomandat și curățare sigură. Setările tale salvate (launcher-ul, rezoluția 3D și nivelul grafic) sunt păstrate automat.",
+                        "Pregătește PC-ul și Minecraft dintr-un singur click: backup automat, drivere video oficiale (NVIDIA / AMD / Intel), setări Windows sigure, Java 25, profilul 'crpoptimizer' (Fabric 26.3 + 20 de moduri), nivel grafic recomandat și curățare sigură. Setările tale salvate (launcher-ul, rezoluția 3D și nivelul grafic) sunt păstrate automat.",
                     )
                     .size(13.0)
                     .color(INK_2),
@@ -3279,7 +3282,7 @@ impl OptimizerApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Un singur buton pregătește tot: Java 25, GPU la performanță maximă, profilul 'crpoptimizer', cele 21 de moduri verificate, nivelul grafic și rezoluția 3D salvată.",
+                        "Un singur buton pregătește tot: Java 25, GPU la performanță maximă, profilul 'crpoptimizer', cele 20 de moduri verificate, nivelul grafic și rezoluția 3D salvată.",
                     )
                     .size(12.0)
                     .color(INK_3),

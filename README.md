@@ -1,6 +1,6 @@
 # CRP-Optimizer
 
-Aplicație nativă Windows 10/11 (scrisă în Rust) cu installer dedicat pentru optimizarea PC-ului și configurarea automată a clientului Minecraft (Java 25, Fabric 26.3, 21 de moduri verificate de performanță) pentru jucătorii **Cartier RP**.
+Aplicație nativă Windows 10/11 (scrisă în Rust) cu installer dedicat pentru optimizarea PC-ului și configurarea automată a clientului Minecraft (Java 25, Fabric 26.3, 20 de moduri verificate de performanță) pentru jucătorii **Cartier RP**.
 
 Codul sursă este publicat în regim **Source-Available View-Only** pentru transparență completă, astfel încât orice jucător să poată verifica exact ce face aplicația, ce chei de registru sunt modificate și cum sunt păstrate backup-urile locale.
 
@@ -42,7 +42,7 @@ CRP-Optimizer este oferit strict **"ca atare" (AS IS)**, fără garanții, pe pr
   1. Creează Punct de Restaurare Windows (dacă nu există deja).
   2. Aplică doar optimizările Windows sigure și recomandate pentru hardware-ul detectat.
   3. Instalează **Adoptium Temurin Java 25** (verificat SHA-256), activează accelerarea GPU High-Performance și pregătește profilele pentru launcher-ele detectate.
-  4. Creează și înregistrează automat instanța/versiunea dedicată **`crpoptimizer`** (Fabric Loader 0.20.1 / MC 26.3) în toate launcher-ele compatibile detectate pe PC (Official Minecraft Launcher, TLauncher, SKLauncher, Modrinth App, Prism Launcher, MultiMC, ATLauncher, CurseForge și Mohist / Folder personalizat), instalează cele 21 de moduri de performanță verificate (inclusiv `crppackoptimizer 1.4.1`, `fastboot26 1.0.1`, `Ixeris` și `Raise Sound Limit Simplified`), profilul grafic potrivit hardware-ului (Ultra-Low 4 chunks pentru PC-uri <= 4.5 GB / iGPU slab sau 8-12 chunks pentru sisteme medii/performante) și configurările optimizate pentru Sodium, Sodium Extra, More Culling, ModernFix, CRP Pack Optimizer, Dynamic FPS, Lithium și ScalableLux.
+  4. Creează și înregistrează automat instanța/versiunea dedicată **`crpoptimizer`** (Fabric Loader 0.20.1 / MC 26.3) în toate launcher-ele compatibile detectate pe PC (Official Minecraft Launcher, TLauncher, SKLauncher, Modrinth App, Prism Launcher, MultiMC, ATLauncher, CurseForge și Mohist / Folder personalizat), instalează cele 20 de moduri de performanță verificate (inclusiv `crppackoptimizer 1.4.6`, `fastboot26 1.0.3` și `Raise Sound Limit Simplified`), profilul grafic potrivit hardware-ului (Ultra-Low 4 chunks pentru PC-uri <= 4.5 GB / iGPU slab sau 8-12 chunks pentru sisteme medii/performante) și configurările optimizate pentru Sodium, Sodium Extra, More Culling, ModernFix, CRP Pack Optimizer, Dynamic FPS, Lithium și ScalableLux.
   5. Rulează **Curățarea Sigură** pentru jurnale vechi, rapoarte de crash și cache-uri temporare.
   6. Verifică și actualizează automat driverul oficial al plăcii video (**NVIDIA**, **AMD** sau **Intel**, integrată sau dedicată) exclusiv de pe serverele oficiale ale producătorilor (inclusiv rezolvarea erorii Sodium `10.18.10.4252 -> 10.18.10.5161` pentru Intel HD 4000/2500 și Bay Trail). Dacă este necesară o actualizare, aplicația se închide scurt, instalează driverul printr-un helper separat fără OpenGL (pentru a preveni crash-ul la resetarea driverului video) și repornește automat cu rezumatul complet. Dacă nu există un driver oficial de gaming pentru o placă foarte veche, aplicația anunță clar utilizatorul să caute manual o versiune mai nouă.
 - Cardul dedicat **Driver Placă Video (NVIDIA / AMD / Intel)** de pe `1. Acasă & Pași` permite verificarea și instalarea driverului oficial și separat, cu avertizare clară pentru versiunile Intel incompatibile cu Sodium.
@@ -54,9 +54,9 @@ CRP-Optimizer este oferit strict **"ca atare" (AS IS)**, fără garanții, pe pr
 - **Rețea și Latență:** `TCPNoDelay` / `TcpAckFrequency=1` / `TcpDelAckTicks=0` pe interfețele IPv4 active, dezactivare Ethernet EEE / Wi-Fi PSM & MIMO SMPS strict unde driverul suportă, stivă TCP `netsh` (`autotuninglevel=normal`, `rss=enabled`, `rsc=disabled`, fără modificarea ECN), optimizare SMB, dezactivare Dynamic Interrupt Steering, buffere `*ReceiveBuffers` plafonate la maxim `1024` fără `*TransmitBuffers` bufferbloat.
 - **Interfață, Confidențialitate, Servicii și NVIDIA:** dezactivare Windows Widgets / News & Interests și aplicații UWP în fundal, etichete clare de risc (`Sigur`, `Moderat`, `Atenție`), protecție automată pentru ecrane tactile și detectare automată NVIDIA.
 
-### 3. Minecraft, Java 25, Fabric 26.3 și 21 de Moduri Verificate (`3. Minecraft & Moduri`)
+### 3. Minecraft, Java 25, Fabric 26.3 și 20 de Moduri Verificate (`3. Minecraft & Moduri`)
 - Interfață simplificată în 3 pași clari (fără butoane duplicate) + secțiune pliabilă **"Opțiuni avansate (opțional)"** închisă implicit:
-  1. **Alege launcher-ul și instalează `'crpoptimizer'`**: un singur buton pregătește automat Java 25, accelerarea GPU High-Performance, profilul/instanța **`crpoptimizer`** (Fabric 0.20.1 / MC 26.3) în launcher-ul ales (inclusiv Modrinth App, Prism Launcher, MultiMC, ATLauncher, CurseForge, Official Minecraft Launcher, TLauncher și SKLauncher), cele 21 de moduri verificate criptografic (SHA-256 și SHA-512), nivelul grafic și rezoluția 3D salvată. `ImmediatelyFast` și `EntityCulling` sunt excluse permanent pentru stabilitate.
+  1. **Alege launcher-ul și instalează `'crpoptimizer'`**: un singur buton pregătește automat Java 25, accelerarea GPU High-Performance, profilul/instanța **`crpoptimizer`** (Fabric 0.20.1 / MC 26.3) în launcher-ul ales (inclusiv Modrinth App, Prism Launcher, MultiMC, ATLauncher, CurseForge, Official Minecraft Launcher, TLauncher și SKLauncher), cele 20 de moduri verificate criptografic (SHA-256 și SHA-512), nivelul grafic și rezoluția 3D salvată. `ImmediatelyFast`, `EntityCulling` și `Ixeris` sunt excluse permanent pentru stabilitate.
   2. **Rezoluție 3D (pentru FPS mai mare)**: slider interactiv (`50%`-`100%`), butoane rapide (`50%`, `65%`, `75%`, `85%`, `100%`, `Auto` cu țintă `30` / `45` / `60` FPS), previzualizare live pe captură reală din server (HUD 100% clar) și butonul **"Salvează și aplică rezoluția 3D"** care salvează atât în `settings.json`, cât și în `config/crppackoptimizer.json`.
   3. **Nivel grafic**: selector simplu cu 4 profile (4-12 chunks) care păstrează tastele, sensibilitatea și limba jucătorului și configurează automat Sodium, Sodium Extra, More Culling, ModernFix, CRP Pack Optimizer, Dynamic FPS, Lithium și ScalableLux.
 - **Preferințe persistente (`settings.json`):** aplicația reține automat launcher-ul ales, folderul personalizat, rezoluția 3D, nivelul grafic, memoria RAM, motorul GC și opțiunea de verificare drivere GPU între sesiuni și la schimbarea launcher-ului.
@@ -80,7 +80,7 @@ CRP-Optimizer este oferit strict **"ca atare" (AS IS)**, fără garanții, pe pr
 - `src/backup.rs`: salvarea automată a valorilor originale și crearea Punctelor de Restaurare Windows.
 - `src/system/drivers.rs`: detectarea plăcilor video (NVIDIA, AMD, Intel) și descărcarea/instalarea oficială HTTPS a driverelor.
 - `src/tweaks/`: lista completă și exactă a celor 35+ optimizări reversibile.
-- `src/minecraft/`: descărcare verificată Java 25, Fabric 26.3, 21 de moduri, preseturi echilibrate și curățare sigură.
+- `src/minecraft/`: descărcare verificată Java 25, Fabric 26.3, 20 de moduri, preseturi echilibrate și curățare sigură.
 - `src/updater.rs`: descărcare HTTPS + verificare strictă SHA-256 a installer-ului de actualizare.
 - `installer/CRP-Optimizer.iss`: scriptul complet Inno Setup 6 pentru build-ul oficial din GitHub Actions.
 
