@@ -1,10 +1,14 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use egui::{Align, Color32, Layout, Margin, RichText, Rounding, Stroke, TextureHandle, Vec2};
+use egui::{
+    Align, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke,
+    TextureHandle, TextureOptions, Vec2,
+};
 
 use crate::auth::{
     clear_session, load_session, poll_device_auth, revoke_auth, save_session, send_telemetry,
@@ -27,8 +31,10 @@ use crate::minecraft::mods::{
     TARGET_FABRIC_LOADER, TARGET_MC_VERSION,
 };
 use crate::minecraft::presets::{
-    apply_minecraft_presets_for_system, recommended_preset_for_system, restore_minecraft_presets,
-    PresetTier,
+    apply_minecraft_presets_for_system_with_resolution, apply_world_resolution_config,
+    format_world_resolution_scale, read_world_resolution_from_mc_dir,
+    recommended_preset_for_system, restore_minecraft_presets, PresetTier, WorldResolutionConfig,
+    WorldResolutionMode,
 };
 use crate::paths::AppPaths;
 use crate::system::drivers::{
@@ -51,6 +57,10 @@ use crate::ui::theme::{
     pixel_button, pixel_button_sized, slot_tile, tip_card, warning_tip_card, BadgeTone,
     PixelBtnKind, CYAN, EDGE_TOP, GROUND, GROUND_2, INK, INK_2, INK_3, LINE, LINE_STRONG,
     PANEL, PANEL_2, SUCCESS, VIOLET, VIOLET_2, WARNING,
+};
+use crate::ui::world_preview::{
+    decode_preview_source, fillrate_savings_info_ro, generate_scaled_preview_color_image,
+    PreviewSource,
 };
 use crate::updater::{
     check_for_updates, download_verify_and_stage_update, launch_windows_installer, UpdateInfo,
@@ -227,6 +237,12 @@ pub struct OptimizerApp {
     gc_mode: GcMode,
     curated_mods: Vec<CuratedMod>,
     preset_tier: PresetTier,
+    world_res_config: WorldResolutionConfig,
+    world_res_user_customized: bool,
+    world_res_loaded_from_disk: bool,
+    world_res_feedback: Option<String>,
+    preview_source: Option<PreviewSource>,
+    preview_textures: HashMap<u8, TextureHandle>,
 
     // Cleaner
     clean_preview: Option<CleanPreview>,
@@ -281,6 +297,18 @@ impl OptimizerApp {
         let ram_mb = compute_recommended_ram_mb(sys_info.total_ram_mb);
         let gc_mode = recommended_gc_for_ram(sys_info.total_ram_mb);
         let preset_tier = recommended_preset_for_system(&sys_info);
+
+        let disk_world_res = read_world_resolution_from_mc_dir(std::path::Path::new(&custom_mc_dir));
+        let (world_res_config, world_res_user_customized, world_res_loaded_from_disk) =
+            match disk_world_res {
+                Some(cfg) => (cfg, true, true),
+                None => (
+                    WorldResolutionConfig::default_for_tier(preset_tier),
+                    false,
+                    false,
+                ),
+            };
+        let preview_source = decode_preview_source().ok();
 
         let (tx, rx) = mpsc::channel();
 
@@ -371,6 +399,12 @@ impl OptimizerApp {
             gc_mode,
             curated_mods,
             preset_tier,
+            world_res_config,
+            world_res_user_customized,
+            world_res_loaded_from_disk,
+            world_res_feedback: None,
+            preview_source,
+            preview_textures: HashMap::new(),
             clean_preview: None,
             clean_old_logs: true,
             clean_crash_reports: true,
@@ -446,6 +480,50 @@ impl OptimizerApp {
 
     fn current_mc_dir(&self) -> PathBuf {
         PathBuf::from(self.custom_mc_dir.trim())
+    }
+
+    fn sync_world_resolution_from_disk(&mut self) {
+        let mc_dir = self.current_mc_dir();
+        if let Some(cfg) = read_world_resolution_from_mc_dir(&mc_dir) {
+            self.world_res_config = cfg;
+            self.world_res_loaded_from_disk = true;
+            self.world_res_user_customized = true;
+            self.world_res_feedback = None;
+        } else {
+            self.world_res_loaded_from_disk = false;
+            if !self.world_res_user_customized {
+                self.world_res_config = WorldResolutionConfig::default_for_tier(self.preset_tier);
+            }
+        }
+    }
+
+    fn apply_world_resolution_only(&mut self) {
+        if !self.guard_can_modify() {
+            return;
+        }
+        let mc_dir = self.current_mc_dir();
+        match apply_world_resolution_config(
+            &mc_dir,
+            self.world_res_config,
+            self.preset_tier,
+            self.sys_info.total_ram_mb,
+            self.sys_info.logical_cores,
+            &self.paths,
+            &mut self.backup_state,
+        ) {
+            Ok(msg) => {
+                self.save_backups();
+                self.world_res_loaded_from_disk = true;
+                self.world_res_user_customized = true;
+                self.world_res_feedback = Some(msg.clone());
+                self.push_status(msg);
+            }
+            Err(e) => {
+                let err_msg = format!("Eroare rezoluție internă 3D: {}", e);
+                self.world_res_feedback = Some(err_msg.clone());
+                self.push_status(err_msg);
+            }
+        }
     }
 
     fn send_telemetry_if_consented(&self) {
@@ -1142,16 +1220,18 @@ impl OptimizerApp {
             return;
         }
         let mc_dir = self.current_mc_dir();
-        match apply_minecraft_presets_for_system(
+        match apply_minecraft_presets_for_system_with_resolution(
             &mc_dir,
             self.preset_tier,
             self.sys_info.total_ram_mb,
             self.sys_info.logical_cores,
+            Some(self.world_res_config),
             &self.paths,
             &mut self.backup_state,
         ) {
             Ok(msg) => {
                 self.save_backups();
+                self.world_res_loaded_from_disk = true;
                 self.push_status(msg);
             }
             Err(e) => self.push_status(format!("Eroare preseturi: {}", e)),
@@ -1165,6 +1245,7 @@ impl OptimizerApp {
         match restore_minecraft_presets(&mut self.backup_state) {
             Ok(msg) => {
                 self.save_backups();
+                self.sync_world_resolution_from_disk();
                 self.push_status(msg);
             }
             Err(e) => self.push_status(format!("Eroare restaurare: {}", e)),
@@ -1348,6 +1429,11 @@ impl OptimizerApp {
         let ram_mb = compute_recommended_ram_mb(sys_info.total_ram_mb);
         let gc_mode = recommended_gc_for_ram(sys_info.total_ram_mb);
         let preset_tier = recommended_preset_for_system(&sys_info);
+        let world_res_config = if self.world_res_user_customized {
+            self.world_res_config
+        } else {
+            WorldResolutionConfig::default_for_tier(preset_tier)
+        };
         let curated_mods = curated_mods_for_ultra_low(preset_tier == PresetTier::UltraLow);
         let tx = self.tx.clone();
         let egui_ctx = ctx.clone();
@@ -1485,11 +1571,12 @@ impl OptimizerApp {
                     Err(e) => warnings.push(format!("Instalare moduri: {}", e)),
                 }
 
-                match apply_minecraft_presets_for_system(
+                match apply_minecraft_presets_for_system_with_resolution(
                     &mc_dir,
                     preset_tier,
                     sys_info.total_ram_mb,
                     sys_info.logical_cores,
+                    Some(world_res_config),
                     &paths,
                     &mut backup_state,
                 ) {
@@ -2682,6 +2769,7 @@ impl OptimizerApp {
                 ui.add_space(6.0);
 
                 let current_name = self.selected_launcher().kind.display_name().to_string();
+                let mut launcher_changed = false;
                 egui::ComboBox::from_label("Alege launcher-ul")
                     .selected_text(&current_name)
                     .width(300.0)
@@ -2698,9 +2786,13 @@ impl OptimizerApp {
                             {
                                 self.custom_mc_dir =
                                     item.game_dir.to_string_lossy().to_string();
+                                launcher_changed = true;
                             }
                         }
                     });
+                if launcher_changed {
+                    self.sync_world_resolution_from_disk();
+                }
 
                 ui.add_space(4.0);
                 ui.label(
@@ -2713,19 +2805,28 @@ impl OptimizerApp {
                 ui.collapsing("Opțiuni avansate (folder personalizat Minecraft)", |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Folder joc:");
-                        ui.add(
+                        let dir_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.custom_mc_dir)
                                 .desired_width(380.0),
                         );
+                        if dir_resp.lost_focus() {
+                            self.sync_world_resolution_from_disk();
+                        }
                         #[cfg(windows)]
                         if pixel_button(ui, "Alege folder...", PixelBtnKind::Stone).clicked() {
                             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                                 self.custom_mc_dir = folder.to_string_lossy().to_string();
+                                self.sync_world_resolution_from_disk();
                             }
                         }
                     });
                 });
             });
+
+            ui.add_space(8.0);
+
+            // Featured: Interactive 3D Internal Resolution Customizer + Live Preview
+            self.render_world_resolution_card(ui);
 
             ui.add_space(8.0);
 
@@ -2960,7 +3061,12 @@ impl OptimizerApp {
                     } else {
                         tier.label_ro().to_string()
                     };
-                    ui.radio_value(&mut self.preset_tier, *tier, label);
+                    if ui.radio_value(&mut self.preset_tier, *tier, label).clicked()
+                        && !self.world_res_user_customized
+                    {
+                        self.world_res_config =
+                            WorldResolutionConfig::default_for_tier(self.preset_tier);
+                    }
                 }
 
                 ui.add_space(8.0);
@@ -2981,6 +3087,314 @@ impl OptimizerApp {
                     }
                 });
             });
+        });
+    }
+
+    fn render_world_resolution_card(&mut self, ui: &mut egui::Ui) {
+        tip_card(ui, true, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    display_text("Rezoluție internă 3D (Cartier RP)", 16.0).color(VIOLET_2),
+                );
+                match self.world_res_config.mode {
+                    WorldResolutionMode::Auto => {
+                        badge_pill(
+                            ui,
+                            &format!("Auto ({} FPS)", self.world_res_config.target_fps),
+                            BadgeTone::Cyan,
+                        );
+                    }
+                    WorldResolutionMode::Manual(pct) => {
+                        let tone = if pct >= 100 {
+                            BadgeTone::Muted
+                        } else {
+                            BadgeTone::Violet
+                        };
+                        badge_pill(ui, &format!("Manual {}%", pct), tone);
+                    }
+                }
+                if self.world_res_loaded_from_disk {
+                    badge_pill(ui, "Config detectat", BadgeTone::Success);
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Ajustează doar rezoluția lumii 3D (crppackoptimizer 1.4.0) pentru FPS mai mare pe plăci video slabe. HUD-ul, chat-ul, telefonul și meniurile Cartier RP rămân 100% clare la rezoluția nativă.",
+                )
+                .size(12.5)
+                .color(INK_2),
+            );
+            ui.add_space(8.0);
+
+            // Mode toggle: Auto (Dinamic) vs Manual (Custom %)
+            let is_auto = matches!(self.world_res_config.mode, WorldResolutionMode::Auto);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Mod scalare 3D:").size(12.5).color(INK_2));
+                if pixel_button(
+                    ui,
+                    "Auto (Dinamic)",
+                    if is_auto {
+                        PixelBtnKind::Primary
+                    } else {
+                        PixelBtnKind::Stone
+                    },
+                )
+                .clicked()
+                {
+                    self.world_res_config.mode = WorldResolutionMode::Auto;
+                    self.world_res_user_customized = true;
+                    self.world_res_feedback = None;
+                }
+                if pixel_button(
+                    ui,
+                    "Manual (Custom %)",
+                    if !is_auto {
+                        PixelBtnKind::Primary
+                    } else {
+                        PixelBtnKind::Stone
+                    },
+                )
+                .clicked()
+                {
+                    if is_auto {
+                        self.world_res_config.mode = WorldResolutionMode::Manual(75);
+                    }
+                    self.world_res_user_customized = true;
+                    self.world_res_feedback = None;
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Quick Preset Pills (50%, 65%, 75%, 85%, 100%, Auto)
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Preseturi rapide:").size(12.0).color(INK_3));
+                for pct in [50u8, 65, 75, 85, 100] {
+                    let selected = self.world_res_config.mode == WorldResolutionMode::Manual(pct);
+                    if pixel_button(
+                        ui,
+                        &format!("{}%", pct),
+                        if selected {
+                            PixelBtnKind::Primary
+                        } else {
+                            PixelBtnKind::Stone
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.world_res_config.mode = WorldResolutionMode::Manual(pct);
+                        self.world_res_user_customized = true;
+                        self.world_res_feedback = None;
+                    }
+                }
+                if pixel_button(
+                    ui,
+                    "Auto",
+                    if is_auto {
+                        PixelBtnKind::Primary
+                    } else {
+                        PixelBtnKind::Stone
+                    },
+                )
+                .clicked()
+                {
+                    self.world_res_config.mode = WorldResolutionMode::Auto;
+                    self.world_res_user_customized = true;
+                    self.world_res_feedback = None;
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Slider (Manual) or Target FPS selector (Auto)
+            match self.world_res_config.mode {
+                WorldResolutionMode::Manual(mut pct) => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Rezoluție 3D:").size(12.5).color(INK));
+                        let slider = egui::Slider::new(&mut pct, 50..=100)
+                            .step_by(5.0)
+                            .suffix("%");
+                        if ui.add(slider).changed() {
+                            self.world_res_config.mode =
+                                WorldResolutionMode::Manual(pct.clamp(50, 100));
+                            self.world_res_user_customized = true;
+                            self.world_res_feedback = None;
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "(scale: {})",
+                                format_world_resolution_scale(self.world_res_config.mode)
+                            ))
+                            .size(11.5)
+                            .color(INK_3),
+                        );
+                    });
+                }
+                WorldResolutionMode::Auto => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Țintă FPS (Auto):").size(12.5).color(INK));
+                        for fps in [30u32, 45, 60] {
+                            let active = self.world_res_config.target_fps == fps;
+                            if pixel_button(
+                                ui,
+                                &format!("{} FPS", fps),
+                                if active {
+                                    PixelBtnKind::Primary
+                                } else {
+                                    PixelBtnKind::Stone
+                                },
+                            )
+                            .clicked()
+                            {
+                                self.world_res_config.target_fps = fps;
+                                self.world_res_user_customized = true;
+                                self.world_res_feedback = None;
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "Modul Auto adaptează dinamic rezoluția 3D între 50% și 100% în timp real în funcție de FPS. Previzualizarea de mai jos simulează scăderea automată la 60%.",
+                        )
+                        .size(11.5)
+                        .color(CYAN),
+                    );
+                }
+            }
+
+            ui.add_space(8.0);
+
+            // Live Visual Preview Widget (cached per scale_pct)
+            let preview_pct: u8 = match self.world_res_config.mode {
+                WorldResolutionMode::Auto => 60,
+                WorldResolutionMode::Manual(pct) => pct.clamp(50, 100),
+            };
+
+            if let Some(ref src) = self.preview_source {
+                let ctx = ui.ctx().clone();
+                let tex = self.preview_textures.entry(preview_pct).or_insert_with(|| {
+                    let img = generate_scaled_preview_color_image(src, preview_pct);
+                    ctx.load_texture(
+                        format!("world_res_preview_{}", preview_pct),
+                        img,
+                        TextureOptions::LINEAR,
+                    )
+                });
+
+                let preview_w = ui.available_width().clamp(320.0, 560.0);
+                let preview_h = (preview_w * 9.0 / 16.0).round();
+                let (rect, _resp) =
+                    ui.allocate_exact_size(Vec2::new(preview_w, preview_h), Sense::hover());
+
+                egui::Image::new((tex.id(), rect.size())).paint_at(ui, rect);
+
+                let painter = ui.painter();
+                painter.rect_stroke(rect, Rounding::ZERO, Stroke::new(1.5_f32, LINE_STRONG));
+
+                // Top-left 100%-sharp Cartier RP HUD badge overlay
+                let tl_text = "CARTIER RP | HUD 100% Clar";
+                let tl_galley = painter.layout_no_wrap(
+                    tl_text.to_string(),
+                    FontId::proportional(11.5),
+                    INK,
+                );
+                let dot_space = 12.0;
+                let pad_x = 8.0;
+                let pad_y = 5.0;
+                let tl_min = rect.left_top() + Vec2::new(10.0, 10.0);
+                let tl_size = Vec2::new(
+                    tl_galley.size().x + pad_x * 2.0 + dot_space,
+                    tl_galley.size().y + pad_y * 2.0,
+                );
+                let tl_rect = Rect::from_min_size(tl_min, tl_size);
+                painter.rect_filled(
+                    tl_rect,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(11, 7, 22, 228),
+                );
+                painter.rect_stroke(tl_rect, Rounding::ZERO, Stroke::new(1.0_f32, VIOLET));
+                painter.circle_filled(
+                    Pos2::new(tl_rect.left() + pad_x + 3.5, tl_rect.center().y),
+                    3.5,
+                    SUCCESS,
+                );
+                painter.galley(
+                    Pos2::new(tl_rect.left() + pad_x + dot_space, tl_rect.top() + pad_y),
+                    tl_galley,
+                    INK,
+                );
+
+                // Bottom-right 100%-sharp HUD status badge overlay
+                let br_text = match self.world_res_config.mode {
+                    WorldResolutionMode::Auto => format!(
+                        "3D: Auto (60% demo, {} FPS) | Meniuri & Telefon: 100%",
+                        self.world_res_config.target_fps
+                    ),
+                    WorldResolutionMode::Manual(pct) => {
+                        format!("3D: {}% | Meniuri & Telefon: 100%", pct.clamp(50, 100))
+                    }
+                };
+                let br_galley = painter.layout_no_wrap(br_text, FontId::proportional(11.5), INK);
+                let br_size = Vec2::new(
+                    br_galley.size().x + pad_x * 2.0,
+                    br_galley.size().y + pad_y * 2.0,
+                );
+                let br_max = rect.right_bottom() - Vec2::new(10.0, 10.0);
+                let br_rect = Rect::from_min_max(br_max - br_size, br_max);
+                painter.rect_filled(
+                    br_rect,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(11, 7, 22, 234),
+                );
+                let br_stroke_col = if is_auto { CYAN } else { VIOLET_2 };
+                painter.rect_stroke(br_rect, Rounding::ZERO, Stroke::new(1.0_f32, br_stroke_col));
+                painter.galley(
+                    Pos2::new(br_rect.left() + pad_x, br_rect.top() + pad_y),
+                    br_galley,
+                    INK,
+                );
+            }
+
+            ui.add_space(8.0);
+
+            // GPU fillrate savings estimate badge
+            let (savings_label, savings_tone) = fillrate_savings_info_ro(
+                self.world_res_config.mode,
+                self.world_res_config.target_fps,
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Impact estimat GPU:").size(12.0).color(INK_3));
+                badge_pill(ui, &savings_label, savings_tone);
+            });
+
+            ui.add_space(8.0);
+
+            // Instant Apply button directly in card
+            ui.horizontal_wrapped(|ui| {
+                if pixel_button(ui, "Aplică rezoluția 3D", PixelBtnKind::Primary).clicked() {
+                    self.apply_world_resolution_only();
+                }
+                ui.label(
+                    RichText::new(
+                        "Salvează instant în config/crppackoptimizer.json (cu backup automat) și se păstrează și la Auto Setup.",
+                    )
+                    .size(11.5)
+                    .color(INK_3),
+                );
+            });
+
+            if let Some(ref fb) = self.world_res_feedback {
+                ui.add_space(4.0);
+                let color = if fb.starts_with("Eroare") {
+                    WARNING
+                } else {
+                    SUCCESS
+                };
+                ui.label(RichText::new(fb).size(12.0).color(color));
+            }
         });
     }
 

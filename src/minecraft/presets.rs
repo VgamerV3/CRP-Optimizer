@@ -400,11 +400,111 @@ pub fn build_modernfix_properties() -> String {
         .to_string()
 }
 
-/// Builds `config/crppackoptimizer.json` tuned to host RAM, tier, and logical core count.
-pub fn build_crppackoptimizer_json(
+/// 3D internal world resolution mode for `crppackoptimizer` (`worldResolutionScale`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorldResolutionMode {
+    Auto,
+    /// Percentage from 50 to 100 (typically in 5% increments).
+    Manual(u8),
+}
+
+/// Complete 3D internal resolution configuration written to `config/crppackoptimizer.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorldResolutionConfig {
+    pub mode: WorldResolutionMode,
+    pub target_fps: u32,
+}
+
+impl WorldResolutionConfig {
+    pub fn default_for_tier(tier: PresetTier) -> Self {
+        Self {
+            mode: if tier == PresetTier::UltraLow {
+                WorldResolutionMode::Auto
+            } else {
+                WorldResolutionMode::Manual(100)
+            },
+            target_fps: 30,
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        let mode = match self.mode {
+            WorldResolutionMode::Auto => WorldResolutionMode::Auto,
+            WorldResolutionMode::Manual(pct) => WorldResolutionMode::Manual(pct.clamp(50, 100)),
+        };
+        Self {
+            mode,
+            target_fps: self.target_fps.clamp(15, 120),
+        }
+    }
+}
+
+/// Formats `WorldResolutionMode` for `config/crppackoptimizer.json` (`"auto"` or `"0.50"`..`"1.00"`).
+pub fn format_world_resolution_scale(mode: WorldResolutionMode) -> String {
+    match mode {
+        WorldResolutionMode::Auto => "auto".to_string(),
+        WorldResolutionMode::Manual(pct) => {
+            let clamped = pct.clamp(50, 100);
+            format!("{:.2}", clamped as f32 / 100.0)
+        }
+    }
+}
+
+/// Parses a `worldResolutionScale` string value from `config/crppackoptimizer.json`.
+pub fn parse_world_resolution_scale(raw: &str) -> WorldResolutionMode {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "auto" || trimmed == "dynamic" {
+        return WorldResolutionMode::Auto;
+    }
+    if let Ok(mut parsed) = trimmed.parse::<f32>() {
+        if parsed.is_finite() {
+            if parsed > 1.0 && parsed <= 100.0 {
+                parsed /= 100.0;
+            }
+            let pct = (parsed.clamp(0.50, 1.00) * 100.0).round() as u8;
+            return WorldResolutionMode::Manual(pct.clamp(50, 100));
+        }
+    }
+    WorldResolutionMode::Manual(100)
+}
+
+/// Parses `worldResolutionScale` and `worldResolutionTargetFps` from a `crppackoptimizer.json` payload.
+pub fn parse_world_resolution_from_json(raw: &str) -> Option<WorldResolutionConfig> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let obj = parsed.as_object()?;
+    let scale_val = obj.get("worldResolutionScale")?;
+
+    let mode = if let Some(s) = scale_val.as_str() {
+        parse_world_resolution_scale(s)
+    } else if let Some(n) = scale_val.as_f64() {
+        parse_world_resolution_scale(&n.to_string())
+    } else {
+        return None;
+    };
+
+    let target_fps = obj
+        .get("worldResolutionTargetFps")
+        .and_then(|v| v.as_u64())
+        .map(|v| (v as u32).clamp(15, 120))
+        .unwrap_or(30);
+
+    Some(WorldResolutionConfig { mode, target_fps }.normalized())
+}
+
+/// Reads the current 3D resolution settings from `<mc_dir>/config/crppackoptimizer.json`, if present.
+pub fn read_world_resolution_from_mc_dir(mc_dir: &Path) -> Option<WorldResolutionConfig> {
+    let path = mc_dir.join("config").join("crppackoptimizer.json");
+    let raw = fs::read_to_string(path).ok()?;
+    parse_world_resolution_from_json(&raw)
+}
+
+/// Builds `config/crppackoptimizer.json` tuned to host RAM, tier, logical core count,
+/// and an optional custom 3D internal resolution override.
+pub fn build_crppackoptimizer_json_with_resolution(
     tier: PresetTier,
     total_ram_mb: u64,
     logical_cores: usize,
+    world_res: Option<WorldResolutionConfig>,
 ) -> String {
     let opt_mem_mib = if tier == PresetTier::UltraLow || total_ram_mb < 8_192 {
         64
@@ -412,10 +512,19 @@ pub fn build_crppackoptimizer_json(
         128
     };
     let startup_worker_threads = if logical_cores <= 4 { 1 } else { 0 };
-    let world_resolution_scale = if tier == PresetTier::UltraLow {
-        "auto"
-    } else {
-        "1.0"
+    let (world_resolution_scale, world_resolution_target_fps) = match world_res {
+        Some(cfg) => {
+            let norm = cfg.normalized();
+            (format_world_resolution_scale(norm.mode), norm.target_fps)
+        }
+        None => {
+            let scale = if tier == PresetTier::UltraLow {
+                "auto".to_string()
+            } else {
+                "1.0".to_string()
+            };
+            (scale, 30)
+        }
     };
     let hud_frame_cache_enabled = tier == PresetTier::UltraLow;
 
@@ -444,13 +553,91 @@ pub fn build_crppackoptimizer_json(
         "startupAsyncFontAtlasEnabled": true,
         "startupAsyncClassScanEnabled": false,
         "worldResolutionScale": world_resolution_scale,
-        "worldResolutionTargetFps": 30,
+        "worldResolutionTargetFps": world_resolution_target_fps,
         "hudFrameCacheEnabled": hud_frame_cache_enabled,
         "hudFrameCacheInterval": 4,
         "renderPearlGl4OptimizationsEnabled": true
     });
 
     serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".into())
+}
+
+/// Builds `config/crppackoptimizer.json` tuned to host RAM, tier, and logical core count.
+pub fn build_crppackoptimizer_json(
+    tier: PresetTier,
+    total_ram_mb: u64,
+    logical_cores: usize,
+) -> String {
+    build_crppackoptimizer_json_with_resolution(tier, total_ram_mb, logical_cores, None)
+}
+
+/// Writes `worldResolutionScale` and `worldResolutionTargetFps` directly into
+/// `<mc_dir>/config/crppackoptimizer.json` with automatic backup, preserving other keys if present.
+pub fn apply_world_resolution_config(
+    mc_dir: &Path,
+    cfg: WorldResolutionConfig,
+    tier: PresetTier,
+    total_ram_mb: u64,
+    logical_cores: usize,
+    paths: &AppPaths,
+    backup_state: &mut BackupState,
+) -> Result<String, PresetError> {
+    let norm = cfg.normalized();
+    let config_dir = mc_dir.join("config");
+    fs::create_dir_all(&config_dir).map_err(|e| PresetError::Io(e.to_string()))?;
+
+    let path = config_dir.join("crppackoptimizer.json");
+    let scale_str = format_world_resolution_scale(norm.mode);
+
+    let content = if path.exists() {
+        match fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        {
+            Some(mut root) if root.is_object() => {
+                if let Some(obj) = root.as_object_mut() {
+                    obj.insert(
+                        "worldResolutionScale".into(),
+                        Value::String(scale_str.clone()),
+                    );
+                    obj.insert(
+                        "worldResolutionTargetFps".into(),
+                        Value::from(norm.target_fps),
+                    );
+                }
+                serde_json::to_string_pretty(&root)
+                    .map_err(|e| PresetError::Io(e.to_string()))?
+            }
+            _ => build_crppackoptimizer_json_with_resolution(
+                tier,
+                total_ram_mb,
+                logical_cores,
+                Some(norm),
+            ),
+        }
+    } else {
+        build_crppackoptimizer_json_with_resolution(tier, total_ram_mb, logical_cores, Some(norm))
+    };
+
+    write_backed_up_config(
+        &path,
+        "mc_crppackoptimizer_json",
+        "mc_crppack",
+        &content,
+        paths,
+        backup_state,
+    )?;
+
+    match norm.mode {
+        WorldResolutionMode::Auto => Ok(format!(
+            "Rezoluția internă 3D a fost aplicată în config/crppackoptimizer.json: Auto (Dinamic, țintă {} FPS).",
+            norm.target_fps
+        )),
+        WorldResolutionMode::Manual(pct) => Ok(format!(
+            "Rezoluția internă 3D a fost aplicată în config/crppackoptimizer.json: {}% (scale {}).",
+            pct, scale_str
+        )),
+    }
 }
 
 /// Builds `config/dynamic_fps.json`.
@@ -569,6 +756,26 @@ pub fn apply_minecraft_presets_for_system(
     paths: &AppPaths,
     backup_state: &mut BackupState,
 ) -> Result<String, PresetError> {
+    apply_minecraft_presets_for_system_with_resolution(
+        mc_dir,
+        tier,
+        total_ram_mb,
+        logical_cores,
+        None,
+        paths,
+        backup_state,
+    )
+}
+
+pub fn apply_minecraft_presets_for_system_with_resolution(
+    mc_dir: &Path,
+    tier: PresetTier,
+    total_ram_mb: u64,
+    logical_cores: usize,
+    world_res: Option<WorldResolutionConfig>,
+    paths: &AppPaths,
+    backup_state: &mut BackupState,
+) -> Result<String, PresetError> {
     fs::create_dir_all(mc_dir).map_err(|e| PresetError::Io(e.to_string()))?;
 
     let options_path = mc_dir.join("options.txt");
@@ -623,7 +830,7 @@ pub fn apply_minecraft_presets_for_system(
         &config_dir.join("crppackoptimizer.json"),
         "mc_crppackoptimizer_json",
         "mc_crppack",
-        &build_crppackoptimizer_json(tier, total_ram_mb, logical_cores),
+        &build_crppackoptimizer_json_with_resolution(tier, total_ram_mb, logical_cores, world_res),
         paths,
         backup_state,
     )?;
@@ -943,5 +1150,80 @@ mod tests {
         assert!(!mc_dir.join("config/sodium-options.json").exists());
         assert!(!mc_dir.join("config/moreculling.toml").exists());
         assert!(!mc_dir.join("config/debugify.json").exists());
+    }
+
+    #[test]
+    fn format_and_parse_world_resolution_scale_values() {
+        assert_eq!(format_world_resolution_scale(WorldResolutionMode::Auto), "auto");
+        assert_eq!(format_world_resolution_scale(WorldResolutionMode::Manual(50)), "0.50");
+        assert_eq!(format_world_resolution_scale(WorldResolutionMode::Manual(65)), "0.65");
+        assert_eq!(format_world_resolution_scale(WorldResolutionMode::Manual(75)), "0.75");
+        assert_eq!(format_world_resolution_scale(WorldResolutionMode::Manual(85)), "0.85");
+        assert_eq!(format_world_resolution_scale(WorldResolutionMode::Manual(100)), "1.00");
+        // Clamping out-of-range values
+        assert_eq!(format_world_resolution_scale(WorldResolutionMode::Manual(10)), "0.50");
+        assert_eq!(format_world_resolution_scale(WorldResolutionMode::Manual(150)), "1.00");
+
+        assert_eq!(parse_world_resolution_scale("auto"), WorldResolutionMode::Auto);
+        assert_eq!(parse_world_resolution_scale(" DYNAMIC "), WorldResolutionMode::Auto);
+        assert_eq!(parse_world_resolution_scale("0.50"), WorldResolutionMode::Manual(50));
+        assert_eq!(parse_world_resolution_scale("0.65"), WorldResolutionMode::Manual(65));
+        assert_eq!(parse_world_resolution_scale("0.75"), WorldResolutionMode::Manual(75));
+        assert_eq!(parse_world_resolution_scale("1.0"), WorldResolutionMode::Manual(100));
+        assert_eq!(parse_world_resolution_scale("1.00"), WorldResolutionMode::Manual(100));
+        assert_eq!(parse_world_resolution_scale("75"), WorldResolutionMode::Manual(75));
+        assert_eq!(parse_world_resolution_scale("invalid"), WorldResolutionMode::Manual(100));
+    }
+
+    #[test]
+    fn world_resolution_json_roundtrip_and_in_place_update() {
+        let dir = tempdir().unwrap();
+        let mc_dir = dir.path().join(".minecraft");
+        let paths = AppPaths::from_root(dir.path().join("app"));
+        paths.ensure_dirs().unwrap();
+        let mut state = BackupState::default();
+
+        // Write initial config with custom extra key to verify in-place preservation
+        let cfg_dir = mc_dir.join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("crppackoptimizer.json"),
+            r#"{"configVersion":15,"worldResolutionScale":"0.85","worldResolutionTargetFps":45,"customFlag":true}"#,
+        )
+        .unwrap();
+
+        let read_initial = read_world_resolution_from_mc_dir(&mc_dir).unwrap();
+        assert_eq!(read_initial.mode, WorldResolutionMode::Manual(85));
+        assert_eq!(read_initial.target_fps, 45);
+
+        let next = WorldResolutionConfig {
+            mode: WorldResolutionMode::Auto,
+            target_fps: 60,
+        };
+        apply_world_resolution_config(&mc_dir, next, PresetTier::Balanced, 16384, 8, &paths, &mut state)
+            .unwrap();
+
+        let read_after = read_world_resolution_from_mc_dir(&mc_dir).unwrap();
+        assert_eq!(read_after.mode, WorldResolutionMode::Auto);
+        assert_eq!(read_after.target_fps, 60);
+
+        let raw: Value = serde_json::from_str(
+            &fs::read_to_string(cfg_dir.join("crppackoptimizer.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["worldResolutionScale"], "auto");
+        assert_eq!(raw["worldResolutionTargetFps"], 60);
+        assert_eq!(raw["customFlag"], true);
+
+        // Apply manual 65% and verify parse back
+        let manual = WorldResolutionConfig {
+            mode: WorldResolutionMode::Manual(65),
+            target_fps: 30,
+        };
+        apply_world_resolution_config(&mc_dir, manual, PresetTier::Balanced, 16384, 8, &paths, &mut state)
+            .unwrap();
+        let read_manual = read_world_resolution_from_mc_dir(&mc_dir).unwrap();
+        assert_eq!(read_manual.mode, WorldResolutionMode::Manual(65));
+        assert_eq!(read_manual.target_fps, 30);
     }
 }
