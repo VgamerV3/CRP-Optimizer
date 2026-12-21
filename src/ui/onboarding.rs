@@ -583,7 +583,7 @@ fn render_step_1_welcome(
 
     ui.label(
         RichText::new(
-            "CRP-Optimizer actualizează oficial driverele GPU (NVIDIA, AMD, Intel), optimizează Windows 10/11 și configurează automat Minecraft (Java 25, Fabric 26.3 și moduri verificate) pentru a reduce lag-ul și blocajele pe Cartier RP.",
+            "CRP-Optimizer actualizează driverele video oficiale (NVIDIA, AMD, Intel), face PC-ul mai rapid și îți pregătește automat Minecraft cu profilul 'crpoptimizer' pentru Cartier RP.",
         )
         .size(13.5)
         .color(INK_2),
@@ -726,18 +726,12 @@ fn render_step_2_windows(ui: &mut Ui) {
 fn render_step_3_minecraft(ui: &mut Ui) {
     badge_pill(ui, "PASUL 3 / 6", BadgeTone::Violet);
     ui.add_space(6.0);
-    ui.label(
-        display_text(
-            "Minecraft, Java 25 & Modpack Fabric 26.3 (3. Minecraft & Moduri)",
-            20.0,
-        )
-        .color(INK),
-    );
+    ui.label(display_text("Minecraft simplu în 3 pași (3. Minecraft & Moduri)", 20.0).color(INK));
     ui.add_space(8.0);
 
     ui.label(
         RichText::new(
-            "Tab-ul 3. Minecraft & Moduri pregătește clientul tău în 4 pași simpli, cu verificare criptografică SHA-256 / SHA-512 pentru fiecare fișier descărcat:",
+            "Nu trebuie să instalezi nimic manual. În tab-ul 3. Minecraft & Moduri faci totul rapid, iar alegerile tale rămân salvate automat:",
         )
         .size(13.0)
         .color(INK_2),
@@ -747,14 +741,14 @@ fn render_step_3_minecraft(ui: &mut Ui) {
     ui.columns(2, |cols| {
         slot_tile(
             &mut cols[0],
-            "1. LAUNCHER",
-            "13 launcher-e detectate automat",
+            "1. LAUNCHER & 'crpoptimizer'",
+            "Alegi launcher-ul și apeși 1 buton",
             VIOLET_2,
         );
         slot_tile(
             &mut cols[1],
-            "2. JAVA 25 + GPU",
-            "Temurin Java 25 + RAM optim",
+            "2. REZOLUȚIE 3D",
+            "50%-100% sau Auto (HUD clar)",
             CYAN,
         );
     });
@@ -762,14 +756,14 @@ fn render_step_3_minecraft(ui: &mut Ui) {
     ui.columns(2, |cols| {
         slot_tile(
             &mut cols[0],
-            "3. FABRIC & MODURI",
-            &format!("Fabric {} (MC {}) + 21 moduri", TARGET_FABRIC_LOADER, TARGET_MC_VERSION),
+            "3. NIVEL GRAFIC",
+            "Pre-ales pentru PC-ul tău",
             SUCCESS,
         );
         slot_tile(
             &mut cols[1],
-            "4. PRESET GRAFIC",
-            "Echilibrat (8-12 chunks)",
+            "PORNIRE JOC",
+            "Pornești profilul 'crpoptimizer'",
             WARNING,
         );
     });
@@ -777,7 +771,10 @@ fn render_step_3_minecraft(ui: &mut Ui) {
     ui.add_space(10.0);
     ui.label(
         RichText::new(
-            "Include modurile oficiale Cartier RP crppackoptimizer 1.4.0 și fastboot26 1.0.0, Sodium, Lithium, FerriteCore și ModernFix. ImmediatelyFast și EntityCulling sunt excluse permanent pentru stabilitate. Tastele, sensibilitatea și limba ta rămân intacte.",
+            format!(
+                "Instalarea pregătește Java 25, Fabric {} (MC {}) și 21 de moduri verificate pentru Cartier RP. Apoi deschizi launcher-ul tău și pornești 'crpoptimizer'. Tastele și limba ta rămân neschimbate.",
+                TARGET_FABRIC_LOADER, TARGET_MC_VERSION
+            ),
         )
         .size(12.5)
         .color(INK_2),
@@ -807,28 +804,28 @@ fn render_step_4_gamemode(ui: &mut Ui) {
         .show(ui, |ui| {
             ui.label(
                 RichText::new(
-                    "• Procesoare hibride (P-core / E-core): alocă automat Minecraft (javaw.exe) pe nucleele rapide P-core și aplicațiile de fundal pe E-core.",
+                    "• Procesoare noi (P-core / E-core): dă puterea maximă pentru Minecraft și ține aplicațiile din fundal separat.",
                 )
                 .color(INK_2),
             );
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "• Plan de alimentare și memorie: activează temporar High / Ultimate Performance și eliberează RAM-ul inactiv al proceselor din fundal.",
+                    "• Performanță maximă și memorie: pornește modul de performanță Windows și eliberează memoria RAM nefolosită.",
                 )
                 .color(INK_2),
             );
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "• Siguranță procese: închide doar aplicațiile bifate explicit de tine (Discord și Steam sunt debifate implicit; Windows și Minecraft sunt protejate permanent).",
+                    "• Siguranță procese: închide doar aplicațiile bifate de tine (Discord și Steam sunt debifate implicit; Windows și Minecraft nu sunt închise niciodată).",
                 )
                 .color(INK_2),
             );
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "• Restaurare automată: la oprirea Game Mode sau la închiderea aplicației, totul revine exact la starea inițială.",
+                    "• Revenire automată: când oprești Game Mode sau închizi aplicația, totul revine exact cum era înainte.",
                 )
                 .color(SUCCESS),
             );
@@ -907,8 +904,8 @@ fn render_step_6_summary(ui: &mut Ui) {
         );
         slot_tile(
             &mut cols[1],
-            "2. DRIVERE GPU + BACKUP",
-            "Restore Point + NVIDIA / AMD / Intel",
+            "2. ALEGE LAUNCHER-UL",
+            "Setările tale rămân salvate",
             SUCCESS,
         );
     });
@@ -916,14 +913,14 @@ fn render_step_6_summary(ui: &mut Ui) {
     ui.columns(2, |cols| {
         slot_tile(
             &mut cols[0],
-            "3. MINECRAFT COMPLET",
-            "Java 25 + Fabric 26.3 + 21 moduri",
+            "3. PORNEȘTE JOCUL",
+            "Selectează profilul 'crpoptimizer'",
             CYAN,
         );
         slot_tile(
             &mut cols[1],
-            "4. ÎNAINTE DE JOC",
-            "Activează Game Mode cu 1 click",
+            "4. ORICÂND REVINO",
+            "Revenire totală cu 1 click",
             WARNING,
         );
     });
@@ -937,7 +934,7 @@ fn render_step_6_summary(ui: &mut Ui) {
         .show(ui, |ui| {
             ui.label(
                 RichText::new(
-                    "Oricând dorești să anulezi modificările, folosește butonul „Revenire totală la original” din bara de sus.",
+                    "Setările alese (launcher-ul, folderul, rezoluția 3D și nivelul grafic) sunt salvate automat în aplicație. Oricând poți anula tot din butonul „Revenire totală la original”.",
                 )
                 .size(12.5)
                 .color(INK),

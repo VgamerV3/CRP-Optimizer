@@ -3,6 +3,7 @@ pub mod backup;
 pub mod gamemode;
 pub mod minecraft;
 pub mod paths;
+pub mod prefs;
 pub mod security;
 pub mod system;
 pub mod tweaks;

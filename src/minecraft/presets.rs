@@ -401,7 +401,7 @@ pub fn build_modernfix_properties() -> String {
 }
 
 /// 3D internal world resolution mode for `crppackoptimizer` (`worldResolutionScale`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorldResolutionMode {
     Auto,
     /// Percentage from 50 to 100 (typically in 5% increments).
@@ -409,7 +409,7 @@ pub enum WorldResolutionMode {
 }
 
 /// Complete 3D internal resolution configuration written to `config/crppackoptimizer.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldResolutionConfig {
     pub mode: WorldResolutionMode,
     pub target_fps: u32,

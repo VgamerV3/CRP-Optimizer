@@ -37,6 +37,7 @@ use crate::minecraft::presets::{
     WorldResolutionMode,
 };
 use crate::paths::AppPaths;
+use crate::prefs::UserPrefs;
 use crate::system::drivers::{
     check_all_gpu_drivers, consume_driver_batch_result, download_driver_package,
     driver_result_file, is_intel_sodium_incompatible, manual_portal_for_vendor,
@@ -135,6 +136,15 @@ struct AutoSetupResult {
     warnings: Vec<String>,
 }
 
+struct SingleLauncherInstallResult {
+    backup_state: BackupState,
+    installed_javaw: Option<PathBuf>,
+    java_release_label: String,
+    summary_lines: Vec<String>,
+    warnings: Vec<String>,
+    world_res_saved: bool,
+}
+
 enum BgEvent {
     AuthStarted {
         generation: u64,
@@ -182,6 +192,7 @@ enum BgEvent {
         result: Result<String, String>,
     },
     ModsInstalled(Result<String, String>),
+    SingleLauncherInstallFinished(SingleLauncherInstallResult),
     UpdateChecked {
         result: Result<Option<UpdateInfo>, String>,
         manual: bool,
@@ -245,6 +256,8 @@ pub struct OptimizerApp {
     world_res_user_customized: bool,
     world_res_loaded_from_disk: bool,
     world_res_feedback: Option<String>,
+    launcher_install_summary: Option<Vec<String>>,
+    launcher_install_warnings: Vec<String>,
     preview_source: Option<PreviewSource>,
     preview_textures: HashMap<u8, TextureHandle>,
 
@@ -275,6 +288,7 @@ impl OptimizerApp {
 
         let sys_info = SystemInfo::detect();
         let backup_state = BackupState::load(&paths.backup_state_file).unwrap_or_default();
+        let prefs = UserPrefs::load(&paths.settings_file);
         let session = load_session(&paths.session_file).ok().flatten();
         let onboarding_state = OnboardingState::load(&paths.onboarding_file);
         let terms_checkbox = onboarding_state.is_terms_valid();
@@ -282,14 +296,23 @@ impl OptimizerApp {
 
         let roots = EnvRoots::from_env();
         let launchers = detect_launchers(&roots);
-        let selected_launcher_idx = launchers
-            .iter()
-            .position(|l| l.detected_on_disk)
+        let selected_launcher_idx = prefs
+            .selected_launcher
+            .and_then(|saved| launchers.iter().position(|l| l.kind == saved))
+            .or_else(|| launchers.iter().position(|l| l.detected_on_disk))
             .unwrap_or(0);
-        let custom_mc_dir = launchers
-            .get(selected_launcher_idx)
-            .map(|l| l.game_dir.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let custom_mc_dir = prefs
+            .custom_mc_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                launchers
+                    .get(selected_launcher_idx)
+                    .map(|l| l.game_dir.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            });
 
         let installed_javaw = find_installed_temurin_25(&paths);
         let java_release_label = if installed_javaw.is_some() {
@@ -298,19 +321,38 @@ impl OptimizerApp {
             "Neinstalat încă".into()
         };
 
-        let ram_mb = compute_recommended_ram_mb(sys_info.total_ram_mb);
-        let gc_mode = recommended_gc_for_ram(sys_info.total_ram_mb);
-        let preset_tier = recommended_preset_for_system(&sys_info);
+        let ram_mb = prefs
+            .ram_mb
+            .map(|r| r.clamp(768, 12288))
+            .unwrap_or_else(|| compute_recommended_ram_mb(sys_info.total_ram_mb));
+        let gc_mode = prefs
+            .gc_mode
+            .unwrap_or_else(|| recommended_gc_for_ram(sys_info.total_ram_mb));
+        let preset_tier = prefs
+            .preset_tier
+            .unwrap_or_else(|| recommended_preset_for_system(&sys_info));
+        let include_gpu_drivers_in_auto = prefs.include_gpu_drivers_in_auto;
 
         let disk_world_res = read_world_resolution_from_mc_dir(std::path::Path::new(&custom_mc_dir));
         let (world_res_config, world_res_user_customized, world_res_loaded_from_disk) =
-            match disk_world_res {
-                Some(cfg) => (cfg, true, true),
-                None => (
+            if prefs.world_res_user_customized {
+                let mode = prefs
+                    .world_res_mode
+                    .unwrap_or_else(|| WorldResolutionConfig::default_for_tier(preset_tier).mode);
+                let target_fps = prefs.world_res_target_fps.unwrap_or(30);
+                (
+                    WorldResolutionConfig { mode, target_fps }.normalized(),
+                    true,
+                    disk_world_res.is_some(),
+                )
+            } else if let Some(cfg) = disk_world_res {
+                (cfg, false, true)
+            } else {
+                (
                     WorldResolutionConfig::default_for_tier(preset_tier),
                     false,
                     false,
-                ),
+                )
             };
         let preview_source = decode_preview_source().ok();
 
@@ -381,7 +423,7 @@ impl OptimizerApp {
             last_poll_at: None,
             poll_in_flight: false,
             consent_checkbox,
-            include_gpu_drivers_in_auto: true,
+            include_gpu_drivers_in_auto,
             auto_setup_progress: None,
             auto_setup_summary,
             auto_setup_warnings,
@@ -407,6 +449,8 @@ impl OptimizerApp {
             world_res_user_customized,
             world_res_loaded_from_disk,
             world_res_feedback: None,
+            launcher_install_summary: None,
+            launcher_install_warnings: Vec::new(),
             preview_source,
             preview_textures: HashMap::new(),
             clean_preview: None,
@@ -478,6 +522,34 @@ impl OptimizerApp {
         }
     }
 
+    fn save_user_prefs(&mut self) {
+        let custom_dir = self.custom_mc_dir.trim();
+        let prefs = UserPrefs {
+            selected_launcher: self
+                .launchers
+                .get(self.selected_launcher_idx)
+                .map(|l| l.kind),
+            custom_mc_dir: if custom_dir.is_empty() {
+                None
+            } else {
+                Some(custom_dir.to_string())
+            },
+            preset_tier: Some(self.preset_tier),
+            ram_mb: Some(self.ram_mb),
+            gc_mode: Some(self.gc_mode),
+            world_res_mode: Some(self.world_res_config.mode),
+            world_res_target_fps: Some(self.world_res_config.target_fps),
+            world_res_user_customized: self.world_res_user_customized,
+            include_gpu_drivers_in_auto: self.include_gpu_drivers_in_auto,
+        };
+        if let Err(e) = prefs.save(&self.paths.settings_file) {
+            self.push_status(format!(
+                "Atenție: nu s-au putut salva preferințele ({}).",
+                e
+            ));
+        }
+    }
+
     fn selected_launcher(&self) -> &DetectedLauncher {
         &self.launchers[self.selected_launcher_idx.min(self.launchers.len().saturating_sub(1))]
     }
@@ -488,16 +560,17 @@ impl OptimizerApp {
 
     fn sync_world_resolution_from_disk(&mut self) {
         let mc_dir = self.current_mc_dir();
-        if let Some(cfg) = read_world_resolution_from_mc_dir(&mc_dir) {
+        let disk_cfg = read_world_resolution_from_mc_dir(&mc_dir);
+        self.world_res_loaded_from_disk = disk_cfg.is_some();
+        if self.world_res_user_customized {
+            // Keep the user's saved 3D resolution choice across launcher switches.
+            return;
+        }
+        if let Some(cfg) = disk_cfg {
             self.world_res_config = cfg;
-            self.world_res_loaded_from_disk = true;
-            self.world_res_user_customized = true;
             self.world_res_feedback = None;
         } else {
-            self.world_res_loaded_from_disk = false;
-            if !self.world_res_user_customized {
-                self.world_res_config = WorldResolutionConfig::default_for_tier(self.preset_tier);
-            }
+            self.world_res_config = WorldResolutionConfig::default_for_tier(self.preset_tier);
         }
     }
 
@@ -505,6 +578,8 @@ impl OptimizerApp {
         if !self.guard_can_modify() {
             return;
         }
+        self.world_res_user_customized = true;
+        self.save_user_prefs();
         let mc_dir = self.current_mc_dir();
         match apply_world_resolution_config(
             &mc_dir,
@@ -518,9 +593,9 @@ impl OptimizerApp {
             Ok(msg) => {
                 self.save_backups();
                 self.world_res_loaded_from_disk = true;
-                self.world_res_user_customized = true;
-                self.world_res_feedback = Some(msg.clone());
-                self.push_status(msg);
+                let full_msg = format!("{} Salvat și în preferințele aplicației.", msg);
+                self.world_res_feedback = Some(full_msg.clone());
+                self.push_status(full_msg);
             }
             Err(e) => {
                 let err_msg = format!("Eroare rezoluție internă 3D: {}", e);
@@ -860,6 +935,23 @@ impl OptimizerApp {
                         Err(err) => self.push_status(format!("Instalare moduri: {}", err)),
                     }
                 }
+                BgEvent::SingleLauncherInstallFinished(res) => {
+                    self.busy_label = None;
+                    self.backup_state = res.backup_state;
+                    self.installed_javaw = res.installed_javaw;
+                    self.java_release_label = res.java_release_label;
+                    if res.world_res_saved {
+                        self.world_res_loaded_from_disk = true;
+                    }
+                    self.launcher_install_summary = Some(res.summary_lines);
+                    self.launcher_install_warnings = res.warnings;
+                    self.save_backups();
+                    self.push_status(format!(
+                        "Gata! Apoi deschide launcher-ul și pornește '{}'.",
+                        CRP_INSTANCE_NAME
+                    ));
+                    self.send_telemetry_if_consented();
+                }
                 BgEvent::UpdateChecked { result, manual } => {
                     self.busy_label = None;
                     match result {
@@ -1148,6 +1240,7 @@ impl OptimizerApp {
         if !self.guard_can_modify() {
             return;
         }
+        self.save_user_prefs();
         let Some(javaw) = self.installed_javaw.clone() else {
             return;
         };
@@ -1258,10 +1351,150 @@ impl OptimizerApp {
         });
     }
 
+    fn trigger_install_single_launcher(&mut self, ctx: &egui::Context) {
+        if !self.guard_can_modify() || self.busy_label.is_some() {
+            return;
+        }
+        self.save_user_prefs();
+        self.launcher_install_summary = None;
+        self.launcher_install_warnings.clear();
+
+        let kind = self.selected_launcher().kind;
+        let launcher_name = kind.display_name().to_string();
+        let mc_dir = self.current_mc_dir();
+        let paths = self.paths.clone();
+        let sys_info = self.sys_info.clone();
+        let mut backup_state = self.backup_state.clone();
+        let mut installed_javaw = self.installed_javaw.clone();
+        let mut java_release_label = self.java_release_label.clone();
+        let ram_mb = self.ram_mb;
+        let gc_mode = self.gc_mode;
+        let preset_tier = self.preset_tier;
+        let world_res_config = self.world_res_config;
+        let curated_mods = self.curated_mods.clone();
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+
+        self.busy_label = Some(format!(
+            "Se pregătește '{}' pe {}...",
+            CRP_INSTANCE_NAME, launcher_name
+        ));
+
+        thread::spawn(move || {
+            let mut summary = Vec::new();
+            let mut warnings = Vec::new();
+            let mut world_res_saved = false;
+
+            // 1. Ensure Temurin Java 25 is installed + GPU High-Performance
+            if installed_javaw.is_none() {
+                match download_and_install_temurin_25(&paths) {
+                    Ok((javaw, rel)) => {
+                        installed_javaw = Some(javaw);
+                        java_release_label = format!("Temurin {}", rel);
+                        summary.push(format!("Java 25 instalat ({}).", rel));
+                    }
+                    Err(e) => warnings.push(format!("Java 25: {}", e)),
+                }
+            } else {
+                summary.push("Java 25 era deja instalat.".into());
+            }
+
+            if let Some(ref javaw) = installed_javaw {
+                match enable_high_perf_gpu_for_java(javaw, &mut backup_state) {
+                    Ok(msg) => summary.push(msg),
+                    Err(e) => warnings.push(format!("GPU High-Performance: {}", e)),
+                }
+            }
+
+            // 2. Fetch Fabric 26.3 metadata and register/update 'crpoptimizer' instance
+            let args = build_jvm_args_for_system(
+                ram_mb,
+                gc_mode,
+                sys_info.total_ram_mb,
+                sys_info.logical_cores,
+            );
+            let fabric_profile = match fetch_fabric_loader_profile_json() {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    warnings.push(format!("Fabric {}: {}", TARGET_MC_VERSION, e));
+                    None
+                }
+            };
+            let javaw_arg = installed_javaw
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(""));
+            match register_crpoptimizer_instance(
+                kind,
+                &mc_dir,
+                javaw_arg,
+                ram_mb,
+                &args,
+                fabric_profile.as_ref(),
+                &paths,
+                &mut backup_state,
+            ) {
+                Ok(_) => summary.push(format!(
+                    "Profilul '{}' (Fabric {} / MC {}) a fost pregătit pe {}.",
+                    CRP_INSTANCE_NAME, TARGET_FABRIC_LOADER, TARGET_MC_VERSION, launcher_name
+                )),
+                Err(e) => warnings.push(format!(
+                    "Profil '{}' pe {}: {}",
+                    CRP_INSTANCE_NAME, launcher_name, e
+                )),
+            }
+
+            // 3. Install verified performance mods
+            match install_curated_mods(&mc_dir, &curated_mods) {
+                Ok(rep) => {
+                    summary.push(format!(
+                        "Moduri de performanță: {} instalate, {} deja prezente.",
+                        rep.installed.len(),
+                        rep.skipped.len()
+                    ));
+                    for err in rep.errors {
+                        warnings.push(format!("Mod: {}", err));
+                    }
+                }
+                Err(e) => warnings.push(format!("Moduri: {}", e)),
+            }
+
+            // 4. Apply saved graphics level + saved 3D resolution
+            match apply_minecraft_presets_for_system_with_resolution(
+                &mc_dir,
+                preset_tier,
+                sys_info.total_ram_mb,
+                sys_info.logical_cores,
+                Some(world_res_config),
+                &paths,
+                &mut backup_state,
+            ) {
+                Ok(msg) => {
+                    world_res_saved = true;
+                    summary.push(msg);
+                }
+                Err(e) => warnings.push(format!("Setări grafice: {}", e)),
+            }
+
+            let _ = backup_state.save(&paths.backup_state_file);
+            let _ = tx.send(BgEvent::SingleLauncherInstallFinished(
+                SingleLauncherInstallResult {
+                    backup_state,
+                    installed_javaw,
+                    java_release_label,
+                    summary_lines: summary,
+                    warnings,
+                    world_res_saved,
+                },
+            ));
+            egui_ctx.request_repaint();
+        });
+    }
+
     fn apply_mc_preset(&mut self) {
         if !self.guard_can_modify() {
             return;
         }
+        self.save_user_prefs();
         let mc_dir = self.current_mc_dir();
         match apply_minecraft_presets_for_system_with_resolution(
             &mc_dir,
@@ -1450,6 +1683,7 @@ impl OptimizerApp {
         if !self.guard_can_modify() || self.busy_label.is_some() {
             return;
         }
+        self.save_user_prefs();
 
         self.auto_setup_summary = None;
         self.auto_setup_warnings.clear();
@@ -1470,15 +1704,11 @@ impl OptimizerApp {
         let mut installed_javaw = self.installed_javaw.clone();
         let mut java_release_label = self.java_release_label.clone();
         let include_gpu_drivers = self.include_gpu_drivers_in_auto;
-        let ram_mb = compute_recommended_ram_mb(sys_info.total_ram_mb);
-        let gc_mode = recommended_gc_for_ram(sys_info.total_ram_mb);
-        let preset_tier = recommended_preset_for_system(&sys_info);
-        let world_res_config = if self.world_res_user_customized {
-            self.world_res_config
-        } else {
-            WorldResolutionConfig::default_for_tier(preset_tier)
-        };
-        let curated_mods = curated_mods_for_ultra_low(preset_tier == PresetTier::UltraLow);
+        let ram_mb = self.ram_mb;
+        let gc_mode = self.gc_mode;
+        let preset_tier = self.preset_tier;
+        let world_res_config = self.world_res_config;
+        let curated_mods = self.curated_mods.clone();
         let tx = self.tx.clone();
         let egui_ctx = ctx.clone();
 
@@ -2055,20 +2285,25 @@ impl OptimizerApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Pregătește întregul PC și clientul Minecraft printr-un singur click: Punct de Restaurare Windows, actualizare oficială driver GPU (NVIDIA / AMD / Intel), optimizări Windows sigure, Adoptium Temurin Java 25 + GPU High-Performance, Fabric 26.3 + 21 de moduri (inclusiv crppackoptimizer 1.4.0 și fastboot26 1.0.0), preset grafic echilibrat și curățare sigură.",
+                        "Pregătește PC-ul și Minecraft dintr-un singur click: backup automat, drivere video oficiale (NVIDIA / AMD / Intel), setări Windows sigure, Java 25, profilul 'crpoptimizer' (Fabric 26.3 + 21 de moduri), nivel grafic recomandat și curățare sigură. Setările tale salvate (launcher-ul, rezoluția 3D și nivelul grafic) sunt păstrate automat.",
                     )
                     .size(13.0)
                     .color(INK_2),
                 );
                 ui.add_space(6.0);
-                ui.checkbox(
-                    &mut self.include_gpu_drivers_in_auto,
-                    RichText::new(
-                        "Include verificarea și actualizarea automată a driverelor plăcii video (NVIDIA / AMD / Intel)",
+                if ui
+                    .checkbox(
+                        &mut self.include_gpu_drivers_in_auto,
+                        RichText::new(
+                            "Verifică și actualizează automat driverul plăcii video (NVIDIA / AMD / Intel)",
+                        )
+                        .size(12.5)
+                        .color(INK),
                     )
-                    .size(12.5)
-                    .color(INK),
-                );
+                    .changed()
+                {
+                    self.save_user_prefs();
+                }
                 ui.add_space(8.0);
 
                 if let Some((step, total, label)) = self.auto_setup_progress.clone() {
@@ -2168,12 +2403,12 @@ impl OptimizerApp {
                         ui.add_space(3.0);
                         let cpu_hint = if self.sys_info.hybrid_cpu.is_hybrid {
                             format!(
-                                "CPU hibrid detectat: {} fire P-core pentru Minecraft, {} fire E-core pentru fundal.",
+                                "Oferă puterea maximă a procesorului pentru Minecraft ({} nuclee rapide) și ține aplicațiile de fundal separat ({} nuclee economice).",
                                 self.sys_info.hybrid_cpu.p_core_logical_count,
                                 self.sys_info.hybrid_cpu.e_core_logical_count
                             )
                         } else {
-                            "Prioritate ridicată pentru Minecraft, plan de alimentare High Performance și eliberare RAM inactiv.".into()
+                            "Dă prioritate jocului Minecraft, activează performanță maximă și eliberează memoria RAM nefolosită.".into()
                         };
                         ui.label(RichText::new(cpu_hint).size(12.5).color(INK_2));
                     });
@@ -2433,7 +2668,7 @@ impl OptimizerApp {
                 );
                 ui.label(
                     RichText::new(
-                        "Rezultatele depind de hardware, drivere și starea sistemului Windows. Fiecare modificare salvează backup automat și poate fi anulată individual sau global din butonul „Revenire totală la original”.",
+                        "Poți sări direct în 3. Minecraft & Moduri ca să alegi launcher-ul tău și să pornești 'crpoptimizer'. Rezultatele depind de hardware, iar orice modificare are backup automat și buton de revenire totală cu 1 click.",
                     )
                     .size(12.0)
                     .color(INK_2),
@@ -2695,7 +2930,7 @@ impl OptimizerApp {
         ui.label(display_text("2. Optimizări Windows 10/11 (reversibile)", 22.0).color(INK));
         ui.label(
             RichText::new(
-                "Fiecare optimizare salvează automat valoarea originală din sistem înainte de aplicare.",
+                "Alege ce vrei să îmbunătățești. Fiecare opțiune salvează setarea originală și poate fi anulată oricând cu 1 click.",
             )
             .color(INK_2),
         );
@@ -2856,46 +3091,40 @@ impl OptimizerApp {
     }
 
     fn render_minecraft_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            display_text(
-                format!(
-                    "3. Minecraft, Java 25 & Fabric {} (MC {})",
-                    TARGET_FABRIC_LOADER, TARGET_MC_VERSION
-                ),
-                21.0,
-            )
-            .color(INK),
-        );
+        ui.label(display_text("3. Minecraft & Moduri", 22.0).color(INK));
         ui.label(
             RichText::new(
-                "Totul este pre-selectat automat pentru PC-ul tău. Poți folosi configurarea rapidă sau poți ajusta detaliile din „Opțiuni avansate”.",
+                "3 pași simpli: alegi launcher-ul și instalezi 'crpoptimizer', setezi rezoluția 3D pentru FPS mai mare și alegi nivelul grafic. Opțiunile tale rămân salvate automat.",
             )
             .color(INK_2),
         );
         ui.add_space(8.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Step 1: Launcher
-            tip_card(ui, false, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(display_text("Pasul 1. Launcher Minecraft", 16.0).color(VIOLET_2));
+            // Card 1: Launcher choice + ONE single primary button
+            tip_card(ui, true, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        display_text("Pasul 1. Alege launcher-ul și instalează 'crpoptimizer'", 16.5)
+                            .color(VIOLET_2),
+                    );
                     if self.selected_launcher().detected_on_disk {
-                        badge_pill(ui, "Detectat automat", BadgeTone::Success);
+                        badge_pill(ui, "Detectat", BadgeTone::Success);
                     } else {
-                        badge_pill(ui, "Selectare manuală", BadgeTone::Warning);
+                        badge_pill(ui, "Alege manual", BadgeTone::Warning);
                     }
                 });
                 ui.add_space(6.0);
 
                 let current_name = self.selected_launcher().kind.display_name().to_string();
                 let mut launcher_changed = false;
-                egui::ComboBox::from_label("Alege launcher-ul")
+                egui::ComboBox::from_label("Launcher-ul tău")
                     .selected_text(&current_name)
                     .width(300.0)
                     .show_ui(ui, |ui| {
                         for (idx, item) in self.launchers.iter().enumerate() {
                             let tag = if item.detected_on_disk {
-                                format!("{} [Detectat automat]", item.kind.display_name())
+                                format!("{} [Detectat]", item.kind.display_name())
                             } else {
                                 item.kind.display_name().to_string()
                             };
@@ -2910,265 +3139,110 @@ impl OptimizerApp {
                         }
                     });
                 if launcher_changed {
+                    self.save_user_prefs();
                     self.sync_world_resolution_from_disk();
                 }
 
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(&self.selected_launcher().note_ro)
-                        .size(12.0)
+                        .size(12.5)
                         .color(INK_2),
                 );
-
                 ui.add_space(4.0);
-                ui.collapsing("Opțiuni avansate (folder personalizat Minecraft)", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Folder joc:");
-                        let dir_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.custom_mc_dir)
-                                .desired_width(380.0),
-                        );
-                        if dir_resp.lost_focus() {
-                            self.sync_world_resolution_from_disk();
-                        }
-                        #[cfg(windows)]
-                        if pixel_button(ui, "Alege folder...", PixelBtnKind::Stone).clicked() {
-                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                self.custom_mc_dir = folder.to_string_lossy().to_string();
-                                self.sync_world_resolution_from_disk();
-                            }
-                        }
+                ui.label(
+                    RichText::new(
+                        "Un singur buton pregătește tot: Java 25, GPU la performanță maximă, profilul 'crpoptimizer', cele 21 de moduri verificate, nivelul grafic și rezoluția 3D salvată.",
+                    )
+                    .size(12.0)
+                    .color(INK_3),
+                );
+
+                ui.add_space(10.0);
+                let busy = self.busy_label.is_some();
+                let is_ready = self.installed_javaw.is_some()
+                    && self.launcher_install_summary.is_some();
+                ui.horizontal_wrapped(|ui| {
+                    let resp = ui.add_enabled_ui(!busy, |ui| {
+                        pixel_button_sized(
+                            ui,
+                            &format!(
+                                "Salvează și instalează '{}' pe acest launcher",
+                                CRP_INSTANCE_NAME
+                            ),
+                            PixelBtnKind::Primary,
+                            Vec2::new(380.0, 42.0),
+                            14.0,
+                        )
                     });
+                    if resp.inner.clicked() {
+                        self.trigger_install_single_launcher(ui.ctx());
+                    }
+
+                    if is_ready || self.installed_javaw.is_some() {
+                        badge_pill(
+                            ui,
+                            &format!(
+                                "Apoi deschide launcher-ul și pornește '{}'.",
+                                CRP_INSTANCE_NAME
+                            ),
+                            BadgeTone::Success,
+                        );
+                    }
                 });
+
+                if let Some(lines) = self.launcher_install_summary.clone() {
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(12, 34, 22))
+                        .stroke(Stroke::new(1.0_f32, SUCCESS))
+                        .rounding(Rounding::ZERO)
+                        .inner_margin(Margin::same(10.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Gata! Apoi deschide launcher-ul și pornește '{}'.",
+                                    CRP_INSTANCE_NAME
+                                ))
+                                .strong()
+                                .color(SUCCESS),
+                            );
+                            ui.add_space(3.0);
+                            for line in lines {
+                                ui.label(RichText::new(format!("• {}", line)).size(12.0).color(INK));
+                            }
+                            if !self.launcher_install_warnings.is_empty() {
+                                ui.add_space(4.0);
+                                for w in &self.launcher_install_warnings {
+                                    ui.label(
+                                        RichText::new(format!("• {}", w))
+                                            .size(11.5)
+                                            .color(WARNING),
+                                    );
+                                }
+                            }
+                        });
+                }
             });
 
             ui.add_space(8.0);
 
-            // Featured: Interactive 3D Internal Resolution Customizer + Live Preview
+            // Card 2: Interactive 3D Internal Resolution + Live Preview
             self.render_world_resolution_card(ui);
 
             ui.add_space(8.0);
 
-            // Step 2: Temurin Java 25, GPU Accel, Auto RAM & GC
-            tip_card(ui, false, |ui| {
-                let rec_ram = compute_recommended_ram_mb(self.sys_info.total_ram_mb);
-                let total_ram_gb = (self.sys_info.total_ram_mb as f64 / 1024.0).round() as u64;
-                let rec_ram_display = if rec_ram < 2048 {
-                    format!("{} MB", rec_ram)
-                } else {
-                    format!("{} GB", (rec_ram as f64 / 1024.0).round() as u64)
-                };
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        display_text("Pasul 2. Java 25, Accelerare GPU & Memorie RAM", 16.0)
-                            .color(VIOLET_2),
-                    );
-                    if self.installed_javaw.is_some() {
-                        badge_pill(ui, "Java 25 instalat", BadgeTone::Success);
-                    } else {
-                        badge_pill(ui, "Neinstalat", BadgeTone::Warning);
-                    }
-                });
-                ui.add_space(6.0);
-
-                ui.columns(2, |cols| {
-                    slot_tile(
-                        &mut cols[0],
-                        "RAM ALOCAT MINECRAFT",
-                        &format!(
-                            "Recomandat automat: {} din {} GB",
-                            rec_ram_display, total_ram_gb
-                        ),
-                        CYAN,
-                    );
-                    slot_tile(
-                        &mut cols[1],
-                        "MOTOR MEMORIE (GC)",
-                        &format!("Recomandat: {}", short_gc_label(self.gc_mode)),
-                        VIOLET_2,
-                    );
-                });
-
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("Status Java 25: {}", self.java_release_label))
-                        .size(12.5)
-                        .color(INK_2),
-                );
-                if let Some(p) = &self.installed_javaw {
-                    ui.label(
-                        RichText::new(format!("Cale javaw.exe: {}", p.display()))
-                            .size(11.5)
-                            .color(SUCCESS),
-                    );
-                }
-
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    let busy = self.busy_label.is_some();
-                    let resp = ui.add_enabled_ui(!busy, |ui| {
-                        pixel_button(
-                            ui,
-                            "Descarcă și configurează Java 25 + GPU High-Perf",
-                            PixelBtnKind::Primary,
-                        )
-                    });
-                    if resp.inner.clicked() {
-                        self.trigger_install_java(ui.ctx());
-                    }
-
-                    if self.installed_javaw.is_some()
-                        && pixel_button(
-                            ui,
-                            &format!("Aplică/creează instanța '{}' pe launcher", CRP_INSTANCE_NAME),
-                            PixelBtnKind::Stone,
-                        )
-                        .clicked()
-                    {
-                        self.apply_launcher_java_profile();
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.collapsing("Opțiuni avansate (RAM manual, Garbage Collector și argumente JVM)", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Memorie alocată Minecraft (-Xmx):");
-                        ui.add(egui::Slider::new(&mut self.ram_mb, 768..=12288).suffix(" MB"));
-                        if pixel_button(
-                            ui,
-                            &format!("Recomandat ({} MB)", rec_ram),
-                            PixelBtnKind::Stone,
-                        )
-                        .clicked()
-                        {
-                            self.ram_mb = rec_ram;
-                        }
-                    });
-                    ui.radio_value(&mut self.gc_mode, GcMode::G1Gc, GcMode::G1Gc.label_ro());
-                    ui.radio_value(
-                        &mut self.gc_mode,
-                        GcMode::GenerationalZgc,
-                        GcMode::GenerationalZgc.label_ro(),
-                    );
-                    let mut jvm_preview = build_jvm_args_for_system(
-                        self.ram_mb,
-                        self.gc_mode,
-                        self.sys_info.total_ram_mb,
-                        self.sys_info.logical_cores,
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Argumente JVM generate (poți copia pentru clienți cu profil blocat):",
-                        )
-                        .size(12.0)
-                        .color(INK_3),
-                    );
-                    ui.add(
-                        egui::TextEdit::multiline(&mut jvm_preview)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .interactive(false),
-                    );
-                });
-            });
-
-            ui.add_space(8.0);
-
-            // Step 3: Fabric 26.3 & Curated Performance Mods
-            tip_card(ui, false, |ui| {
-                let enabled_mods = self.curated_mods.iter().filter(|m| m.enabled).count();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        display_text(
-                            format!(
-                                "Pasul 3. Fabric {} (MC {}) & Moduri de Performanță",
-                                TARGET_FABRIC_LOADER, TARGET_MC_VERSION
-                            ),
-                            16.0,
-                        )
-                        .color(VIOLET_2),
-                    );
-                    badge_pill(
-                        ui,
-                        &format!("{}/{} selectate", enabled_mods, self.curated_mods.len()),
-                        BadgeTone::Cyan,
-                    );
-                });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Creează versiunea/instanța dedicată '{}' (Fabric {} / MC {}) în launcher-ul selectat (Official, TLauncher, SKLauncher, Modrinth App, Prism, MultiMC, ATLauncher, CurseForge). Toate cele 21 de moduri (inclusiv crppackoptimizer 1.4.0 și fastboot26 1.0.0) sunt verificate SHA-256 și SHA-512; ImmediatelyFast și EntityCulling sunt excluse permanent.",
-                        CRP_INSTANCE_NAME, TARGET_FABRIC_LOADER, TARGET_MC_VERSION
-                    ))
-                    .size(12.5)
-                    .color(INK_2),
-                );
-                ui.add_space(8.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    let busy = self.busy_label.is_some();
-                    if ui
-                        .add_enabled_ui(!busy, |ui| {
-                            pixel_button(
-                                ui,
-                                &format!(
-                                    "Creează instanța '{}' (Fabric {} / MC {})",
-                                    CRP_INSTANCE_NAME, TARGET_FABRIC_LOADER, TARGET_MC_VERSION
-                                ),
-                                PixelBtnKind::Primary,
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        self.trigger_install_fabric(ui.ctx());
-                    }
-
-                    if ui
-                        .add_enabled_ui(!busy, |ui| {
-                            pixel_button(ui, "Instalează modurile de performanță", PixelBtnKind::Primary)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        self.trigger_install_mods(ui.ctx());
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.collapsing("Opțiuni avansate (lista completă a celor 21 de moduri)", |ui| {
-                    for m in &mut self.curated_mods {
-                        ui.checkbox(
-                            &mut m.enabled,
-                            format!(
-                                "{} ({}) - {}",
-                                m.display_name, m.version_label, m.description_ro
-                            ),
-                        );
-                    }
-                });
-            });
-
-            ui.add_space(8.0);
-
-            // Step 4: Balanced options.txt & Mod Config Presets
+            // Card 3: Simple 4-tier graphics level selector
             tip_card(ui, false, |ui| {
                 let auto_tier = recommended_preset_for_system(&self.sys_info);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        display_text(
-                            "Pasul 4. Preset grafic și configurări moduri (options.txt + Sodium)",
-                            16.0,
-                        )
-                        .color(VIOLET_2),
-                    );
-                    badge_pill(ui, "Recomandat pentru PC-ul tău", BadgeTone::Violet);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(display_text("Pasul 3. Nivel grafic", 16.5).color(VIOLET_2));
+                    badge_pill(ui, "Salvat automat", BadgeTone::Violet);
                 });
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Păstrează tastele, sensibilitatea și limba ta. Adaptează distanța de randare (4 chunks pe Ultra-Low sau 8-12 chunks pe restul profilurilor) și configurează automat Sodium, Sodium Extra, More Culling, ModernFix, CRP Pack Optimizer, Dynamic FPS, Lithium și ScalableLux cu backup automat.",
+                        "Alege cât de ușor să ruleze jocul. Tastele, sensibilitatea și limba ta rămân neschimbate.",
                     )
                     .size(12.5)
                     .color(INK_2),
@@ -3181,24 +3255,23 @@ impl OptimizerApp {
                     } else {
                         tier.label_ro().to_string()
                     };
-                    if ui.radio_value(&mut self.preset_tier, *tier, label).clicked()
-                        && !self.world_res_user_customized
-                    {
-                        self.world_res_config =
-                            WorldResolutionConfig::default_for_tier(self.preset_tier);
+                    if ui.radio_value(&mut self.preset_tier, *tier, label).clicked() {
+                        if !self.world_res_user_customized {
+                            self.world_res_config =
+                                WorldResolutionConfig::default_for_tier(self.preset_tier);
+                        }
+                        self.save_user_prefs();
                     }
                 }
 
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    if pixel_button(ui, "Aplică presetul grafic selectat", PixelBtnKind::Primary)
-                        .clicked()
-                    {
+                    if pixel_button(ui, "Aplică nivelul grafic", PixelBtnKind::Primary).clicked() {
                         self.apply_mc_preset();
                     }
                     if pixel_button(
                         ui,
-                        "Restaurează options.txt / Sodium original",
+                        "Restaurează setările originale",
                         PixelBtnKind::Stone,
                     )
                     .clicked()
@@ -3207,14 +3280,216 @@ impl OptimizerApp {
                     }
                 });
             });
+
+            ui.add_space(8.0);
+
+            // Collapsed Card 4: Optional Advanced Controls (closed by default)
+            tip_card(ui, false, |ui| {
+                ui.collapsing("Opțiuni avansate (opțional)", |ui| {
+                    ui.add_space(4.0);
+
+                    // Custom Minecraft folder picker
+                    ui.label(
+                        RichText::new("Folder Minecraft personalizat")
+                            .strong()
+                            .size(13.0)
+                            .color(INK),
+                    );
+                    ui.horizontal(|ui| {
+                        let dir_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_mc_dir)
+                                .desired_width(380.0),
+                        );
+                        if dir_resp.lost_focus() {
+                            self.save_user_prefs();
+                            self.sync_world_resolution_from_disk();
+                        }
+                        #[cfg(windows)]
+                        if pixel_button(ui, "Alege folder...", PixelBtnKind::Stone).clicked() {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                self.custom_mc_dir = folder.to_string_lossy().to_string();
+                                self.save_user_prefs();
+                                self.sync_world_resolution_from_disk();
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Manual RAM, GC & JVM preview
+                    let rec_ram = compute_recommended_ram_mb(self.sys_info.total_ram_mb);
+                    ui.label(
+                        RichText::new("Memorie RAM și motor Java")
+                            .strong()
+                            .size(13.0)
+                            .color(INK),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Status Java 25: {}",
+                            self.java_release_label
+                        ))
+                        .size(12.0)
+                        .color(INK_2),
+                    );
+                    if let Some(p) = &self.installed_javaw {
+                        ui.label(
+                            RichText::new(format!("Cale javaw.exe: {}", p.display()))
+                                .size(11.5)
+                                .color(SUCCESS),
+                        );
+                    }
+                    let mut java_prefs_changed = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("RAM alocat (-Xmx):");
+                        if ui
+                            .add(egui::Slider::new(&mut self.ram_mb, 768..=12288).suffix(" MB"))
+                            .changed()
+                        {
+                            java_prefs_changed = true;
+                        }
+                        if pixel_button(
+                            ui,
+                            &format!("Recomandat ({} MB)", rec_ram),
+                            PixelBtnKind::Stone,
+                        )
+                        .clicked()
+                        {
+                            self.ram_mb = rec_ram;
+                            java_prefs_changed = true;
+                        }
+                    });
+                    if ui
+                        .radio_value(&mut self.gc_mode, GcMode::G1Gc, GcMode::G1Gc.label_ro())
+                        .clicked()
+                    {
+                        java_prefs_changed = true;
+                    }
+                    if ui
+                        .radio_value(
+                            &mut self.gc_mode,
+                            GcMode::GenerationalZgc,
+                            GcMode::GenerationalZgc.label_ro(),
+                        )
+                        .clicked()
+                    {
+                        java_prefs_changed = true;
+                    }
+                    if java_prefs_changed {
+                        self.save_user_prefs();
+                    }
+
+                    let mut jvm_preview = build_jvm_args_for_system(
+                        self.ram_mb,
+                        self.gc_mode,
+                        self.sys_info.total_ram_mb,
+                        self.sys_info.logical_cores,
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Argumente JVM (pentru clienți cu profil blocat):",
+                        )
+                        .size(11.5)
+                        .color(INK_3),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut jvm_preview)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .interactive(false),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Manual re-download triggers (power users only)
+                    ui.label(
+                        RichText::new("Re-descărcare manuală componente")
+                            .strong()
+                            .size(13.0)
+                            .color(INK),
+                    );
+                    let busy = self.busy_label.is_some();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                pixel_button(ui, "Doar Java 25", PixelBtnKind::Stone)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.trigger_install_java(ui.ctx());
+                        }
+                        if self.installed_javaw.is_some()
+                            && pixel_button(
+                                ui,
+                                "Actualizează doar profilul Java",
+                                PixelBtnKind::Stone,
+                            )
+                            .clicked()
+                        {
+                            self.apply_launcher_java_profile();
+                        }
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                pixel_button(ui, "Doar Fabric", PixelBtnKind::Stone)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.trigger_install_fabric(ui.ctx());
+                        }
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                pixel_button(ui, "Doar modurile", PixelBtnKind::Stone)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.trigger_install_mods(ui.ctx());
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    // Individual mod toggles
+                    let enabled_mods = self.curated_mods.iter().filter(|m| m.enabled).count();
+                    ui.label(
+                        RichText::new(format!(
+                            "Lista modurilor ({}/{} active, verificate SHA-256 / SHA-512):",
+                            enabled_mods,
+                            self.curated_mods.len()
+                        ))
+                        .strong()
+                        .size(13.0)
+                        .color(INK),
+                    );
+                    for m in &mut self.curated_mods {
+                        ui.checkbox(
+                            &mut m.enabled,
+                            format!(
+                                "{} ({}) - {}",
+                                m.display_name, m.version_label, m.description_ro
+                            ),
+                        );
+                    }
+                });
+            });
         });
     }
 
     fn render_world_resolution_card(&mut self, ui: &mut egui::Ui) {
-        tip_card(ui, true, |ui| {
+        let mut prefs_dirty = false;
+        tip_card(ui, false, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    display_text("Rezoluție internă 3D (Cartier RP)", 16.0).color(VIOLET_2),
+                    display_text("Pasul 2. Rezoluție 3D (pentru FPS mai mare)", 16.5)
+                        .color(VIOLET_2),
                 );
                 match self.world_res_config.mode {
                     WorldResolutionMode::Auto => {
@@ -3230,67 +3505,31 @@ impl OptimizerApp {
                         } else {
                             BadgeTone::Violet
                         };
-                        badge_pill(ui, &format!("Manual {}%", pct), tone);
+                        badge_pill(ui, &format!("{}%", pct), tone);
                     }
                 }
-                if self.world_res_loaded_from_disk {
-                    badge_pill(ui, "Config detectat", BadgeTone::Success);
+                if self.world_res_user_customized {
+                    badge_pill(ui, "Salvat", BadgeTone::Success);
+                } else if self.world_res_loaded_from_disk {
+                    badge_pill(ui, "Detectat", BadgeTone::Success);
                 }
             });
 
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Ajustează doar rezoluția lumii 3D (crppackoptimizer 1.4.0) pentru FPS mai mare pe plăci video slabe. HUD-ul, chat-ul, telefonul și meniurile Cartier RP rămân 100% clare la rezoluția nativă.",
+                    "Redu doar claritatea lumii 3D pentru mai multe FPS pe plăci video slabe. Chat-ul, telefonul și meniurile Cartier RP rămân 100% clare.",
                 )
                 .size(12.5)
                 .color(INK_2),
             );
             ui.add_space(8.0);
 
-            // Mode toggle: Auto (Dinamic) vs Manual (Custom %)
             let is_auto = matches!(self.world_res_config.mode, WorldResolutionMode::Auto);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Mod scalare 3D:").size(12.5).color(INK_2));
-                if pixel_button(
-                    ui,
-                    "Auto (Dinamic)",
-                    if is_auto {
-                        PixelBtnKind::Primary
-                    } else {
-                        PixelBtnKind::Stone
-                    },
-                )
-                .clicked()
-                {
-                    self.world_res_config.mode = WorldResolutionMode::Auto;
-                    self.world_res_user_customized = true;
-                    self.world_res_feedback = None;
-                }
-                if pixel_button(
-                    ui,
-                    "Manual (Custom %)",
-                    if !is_auto {
-                        PixelBtnKind::Primary
-                    } else {
-                        PixelBtnKind::Stone
-                    },
-                )
-                .clicked()
-                {
-                    if is_auto {
-                        self.world_res_config.mode = WorldResolutionMode::Manual(75);
-                    }
-                    self.world_res_user_customized = true;
-                    self.world_res_feedback = None;
-                }
-            });
 
-            ui.add_space(6.0);
-
-            // Quick Preset Pills (50%, 65%, 75%, 85%, 100%, Auto)
+            // Quick preset buttons (50%, 65%, 75%, 85%, 100%, Auto)
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Preseturi rapide:").size(12.0).color(INK_3));
+                ui.label(RichText::new("Rapid:").size(12.0).color(INK_3));
                 for pct in [50u8, 65, 75, 85, 100] {
                     let selected = self.world_res_config.mode == WorldResolutionMode::Manual(pct);
                     if pixel_button(
@@ -3307,6 +3546,7 @@ impl OptimizerApp {
                         self.world_res_config.mode = WorldResolutionMode::Manual(pct);
                         self.world_res_user_customized = true;
                         self.world_res_feedback = None;
+                        prefs_dirty = true;
                     }
                 }
                 if pixel_button(
@@ -3323,6 +3563,7 @@ impl OptimizerApp {
                     self.world_res_config.mode = WorldResolutionMode::Auto;
                     self.world_res_user_customized = true;
                     self.world_res_feedback = None;
+                    prefs_dirty = true;
                 }
             });
 
@@ -3341,10 +3582,11 @@ impl OptimizerApp {
                                 WorldResolutionMode::Manual(pct.clamp(50, 100));
                             self.world_res_user_customized = true;
                             self.world_res_feedback = None;
+                            prefs_dirty = true;
                         }
                         ui.label(
                             RichText::new(format!(
-                                "(scale: {})",
+                                "(valoare: {})",
                                 format_world_resolution_scale(self.world_res_config.mode)
                             ))
                             .size(11.5)
@@ -3371,13 +3613,14 @@ impl OptimizerApp {
                                 self.world_res_config.target_fps = fps;
                                 self.world_res_user_customized = true;
                                 self.world_res_feedback = None;
+                                prefs_dirty = true;
                             }
                         }
                     });
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(
-                            "Modul Auto adaptează dinamic rezoluția 3D între 50% și 100% în timp real în funcție de FPS. Previzualizarea de mai jos simulează scăderea automată la 60%.",
+                            "Modul Auto reglează singur rezoluția 3D între 50% și 100% ca să păstreze FPS-ul dorit. Imaginea de mai jos arată un exemplu la 60%.",
                         )
                         .size(11.5)
                         .color(CYAN),
@@ -3486,20 +3729,22 @@ impl OptimizerApp {
                 self.world_res_config.target_fps,
             );
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Impact estimat GPU:").size(12.0).color(INK_3));
+                ui.label(RichText::new("Ajutor FPS estimat:").size(12.0).color(INK_3));
                 badge_pill(ui, &savings_label, savings_tone);
             });
 
             ui.add_space(8.0);
 
-            // Instant Apply button directly in card
+            // Primary Save + Apply button
             ui.horizontal_wrapped(|ui| {
-                if pixel_button(ui, "Aplică rezoluția 3D", PixelBtnKind::Primary).clicked() {
+                if pixel_button(ui, "Salvează și aplică rezoluția 3D", PixelBtnKind::Primary)
+                    .clicked()
+                {
                     self.apply_world_resolution_only();
                 }
                 ui.label(
                     RichText::new(
-                        "Salvează instant în config/crppackoptimizer.json (cu backup automat) și se păstrează și la Auto Setup.",
+                        "Se salvează în aplicație și în joc, și rămâne activă și când schimbi launcher-ul.",
                     )
                     .size(11.5)
                     .color(INK_3),
@@ -3516,10 +3761,13 @@ impl OptimizerApp {
                 ui.label(RichText::new(fb).size(12.0).color(color));
             }
         });
+        if prefs_dirty {
+            self.save_user_prefs();
+        }
     }
 
     fn render_gamemode_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(display_text("4. Game Mode cu suport CPU hibrid (P-core / E-core)", 21.0).color(INK));
+        ui.label(display_text("4. Game Mode (înainte să intri în joc)", 21.0).color(INK));
         ui.add_space(8.0);
 
         tip_card(ui, true, |ui| {
@@ -3527,7 +3775,7 @@ impl OptimizerApp {
                 if self.game_mode.active {
                     if pixel_button_sized(
                         ui,
-                        "Oprește Game Mode și restaurează",
+                        "Oprește Game Mode și revino",
                         PixelBtnKind::Danger,
                         Vec2::new(260.0, 42.0),
                         14.5,
@@ -3537,7 +3785,7 @@ impl OptimizerApp {
                         self.toggle_game_mode();
                     }
 
-                    if pixel_button(ui, "Re-aplică P-core pe Minecraft pornit", PixelBtnKind::Stone)
+                    if pixel_button(ui, "Aplică din nou pe Minecraft pornit", PixelBtnKind::Stone)
                         .clicked()
                     {
                         self.refresh_game_mode_pinning();
@@ -3559,7 +3807,7 @@ impl OptimizerApp {
             if self.sys_info.hybrid_cpu.is_hybrid {
                 ui.label(
                     RichText::new(format!(
-                        "Procesor hibrid detectat: {} fire P-core (alocate către Minecraft javaw.exe) și {} fire E-core (pentru aplicațiile din fundal).",
+                        "Minecraft primește cele {} fire rapide ale procesorului, iar aplicațiile din fundal sunt mutate pe cele {} fire economice.",
                         self.sys_info.hybrid_cpu.p_core_logical_count,
                         self.sys_info.hybrid_cpu.e_core_logical_count
                     ))
@@ -3568,7 +3816,7 @@ impl OptimizerApp {
             } else {
                 ui.label(
                     RichText::new(
-                        "Procesor uniform detectat: Game Mode va seta prioritate ridicată pentru Minecraft, va optimiza planul de alimentare și va elibera RAM-ul inactiv.",
+                        "Game Mode dă prioritate jocului Minecraft, activează performanță maximă și eliberează memoria RAM nefolosită.",
                     )
                     .color(INK_2),
                 );
@@ -3577,7 +3825,7 @@ impl OptimizerApp {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Toate modificările Game Mode (plan alimentare, timer 1ms, prioritate și afinitate CPU) sunt restaurate automat la oprire sau la închiderea aplicației.",
+                    "Când oprești Game Mode sau închizi aplicația, Windows revine automat exact cum era înainte.",
                 )
                 .size(12.0)
                 .color(INK_3),
@@ -3628,7 +3876,7 @@ impl OptimizerApp {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Curățarea NU atinge niciodată lumile tale (saves/), conturile, pozele (screenshots/), lista de servere (servers.dat), tastele și setările (options.txt), folderul config/, modurile sau resource pack-urile.",
+                    "Curățarea șterge doar fișiere vechi și temporare. NU atinge niciodată lumile tale, conturile, pozele, serverele, tastele, modurile sau resource pack-urile.",
                 )
                 .color(INK),
             );
@@ -4010,13 +4258,6 @@ fn recommended_gc_for_ram(total_ram_mb: u64) -> GcMode {
         GcMode::GenerationalZgc
     } else {
         GcMode::G1Gc
-    }
-}
-
-fn short_gc_label(mode: GcMode) -> &'static str {
-    match mode {
-        GcMode::G1Gc => "G1GC (echilibrat RAM)",
-        GcMode::GenerationalZgc => "Generational ZGC (pauze minime)",
     }
 }
 
