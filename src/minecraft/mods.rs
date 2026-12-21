@@ -1,8 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::minecraft::launchers::{LauncherKind, CRP_VERSION_ID};
@@ -429,6 +431,150 @@ pub fn install_fabric_for_launcher(
     }
 }
 
+pub const MANAGED_MODS_MANIFEST: &str = ".crp-managed-mods.json";
+
+/// Filename prefixes for every mod currently or previously managed by CRP-Optimizer.
+/// Unrelated user-installed jars are never touched during sync.
+pub const KNOWN_MANAGED_JAR_PREFIXES: &[&str] = &[
+    "crppackoptimizer-",
+    "fastboot26-",
+    "fabric-api-",
+    "sodium-fabric-",
+    "sodium-extra-fabric-",
+    "reeses-sodium-options-",
+    "lithium-fabric-",
+    "ferritecore-",
+    "modernfix-",
+    "moreculling-",
+    "badoptimizations-",
+    "krypton-",
+    "packetfixer-",
+    "debugify-",
+    "scalablelux-",
+    "ixeris-",
+    "rsls-",
+    "dynamic-fps-",
+    "language-reload-",
+    "cloth-config-",
+    "modmenu-",
+    "c2me-",
+    "c2me-fabric-",
+    "placeholder-api-",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedModEntry {
+    pub slug: String,
+    pub filename: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedModsManifest {
+    pub schema_version: u32,
+    pub optimizer_version: String,
+    pub managed_files: Vec<ManagedModEntry>,
+}
+
+impl Default for ManagedModsManifest {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            optimizer_version: env!("CARGO_PKG_VERSION").to_string(),
+            managed_files: Vec::new(),
+        }
+    }
+}
+
+impl ManagedModsManifest {
+    pub fn load(mods_dir: &Path) -> Self {
+        let path = mods_dir.join(MANAGED_MODS_MANIFEST);
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, mods_dir: &Path) -> Result<(), ModInstallError> {
+        fs::create_dir_all(mods_dir).map_err(|e| ModInstallError::Io(e.to_string()))?;
+        let path = mods_dir.join(MANAGED_MODS_MANIFEST);
+        let tmp = mods_dir.join(format!("{}.tmp", MANAGED_MODS_MANIFEST));
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| ModInstallError::Io(e.to_string()))?;
+        fs::write(&tmp, json).map_err(|e| ModInstallError::Io(e.to_string()))?;
+        fs::rename(&tmp, &path).map_err(|e| ModInstallError::Io(e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModSyncStatus {
+    pub instance_exists: bool,
+    pub to_add: Vec<String>,
+    pub to_update: Vec<String>,
+    pub to_remove: Vec<String>,
+    pub up_to_date_count: usize,
+}
+
+impl ModSyncStatus {
+    pub fn needs_sync(&self) -> bool {
+        !self.to_add.is_empty() || !self.to_update.is_empty() || !self.to_remove.is_empty()
+    }
+
+    pub fn summary_ro(&self) -> String {
+        if !self.instance_exists {
+            return "Instanța nu a fost creată încă.".into();
+        }
+        if !self.needs_sync() {
+            return format!(
+                "Toate cele {} moduri din instanța '{}' sunt la zi.",
+                self.up_to_date_count,
+                crate::minecraft::launchers::CRP_INSTANCE_NAME
+            );
+        }
+        let mut parts = Vec::new();
+        if !self.to_add.is_empty() {
+            parts.push(format!("+{} noi", self.to_add.len()));
+        }
+        if !self.to_update.is_empty() {
+            parts.push(format!("{} actualizate", self.to_update.len()));
+        }
+        if !self.to_remove.is_empty() {
+            parts.push(format!("{} vechi de șters", self.to_remove.len()));
+        }
+        format!("De sincronizat: {}", parts.join(", "))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModSyncReport {
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+    pub removed: Vec<String>,
+    pub unchanged: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+impl ModSyncReport {
+    pub fn summary_ro(&self) -> String {
+        let mut msg = format!(
+            "Moduri sincronizate: {} actualizate, {} noi, {} eliminate, {} deja la zi.",
+            self.updated.len(),
+            self.added.len(),
+            self.removed.len(),
+            self.unchanged.len()
+        );
+        if !self.errors.is_empty() {
+            msg.push_str(&format!(
+                " Erori ({}): {}",
+                self.errors.len(),
+                self.errors.join("; ")
+            ));
+        }
+        msg
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ModInstallReport {
     pub installed: Vec<String>,
@@ -436,17 +582,196 @@ pub struct ModInstallReport {
     pub errors: Vec<String>,
 }
 
-/// Downloads and strictly SHA-256 + SHA-512 verifies every selected pinned mod into `<mc_dir>/mods/`.
-pub fn install_curated_mods(
+fn managed_prefixes_for_slug(slug: &str) -> &'static [&'static str] {
+    match slug {
+        "crppackoptimizer" => &["crppackoptimizer-"],
+        "fastboot26" => &["fastboot26-"],
+        "fabric-api" => &["fabric-api-"],
+        "sodium" => &["sodium-fabric-"],
+        "sodium-extra" => &["sodium-extra-fabric-"],
+        "reeses-sodium-options" => &["reeses-sodium-options-"],
+        "lithium" => &["lithium-fabric-"],
+        "ferrite-core" => &["ferritecore-"],
+        "modernfix-mvus" => &["modernfix-"],
+        "moreculling" => &["moreculling-"],
+        "badoptimizations" => &["badoptimizations-"],
+        "krypton" => &["krypton-"],
+        "packet-fixer" => &["packetfixer-"],
+        "debugify" => &["debugify-"],
+        "scalablelux" => &["scalablelux-"],
+        "ixeris" => &["ixeris-"],
+        "rsls" => &["rsls-"],
+        "dynamic-fps" => &["dynamic-fps-"],
+        "language-reload" => &["language-reload-"],
+        "cloth-config" => &["cloth-config-"],
+        "modmenu" => &["modmenu-"],
+        _ => &[],
+    }
+}
+
+fn is_known_managed_jar_name(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.ends_with(".jar")
+        && KNOWN_MANAGED_JAR_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn list_jar_filenames(mods_dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return Vec::new();
+    };
+    let mut jars = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.to_ascii_lowercase().ends_with(".jar") {
+            jars.push(name.to_string());
+        }
+    }
+    jars.sort_by_key(|n| n.to_ascii_lowercase());
+    jars
+}
+
+/// Inspects an existing instance's `mods/` folder against the desired curated list and manifest.
+/// Never flags unrelated user-installed custom mods for removal.
+pub fn inspect_instance_mod_sync(mc_dir: &Path, desired_mods: &[CuratedMod]) -> ModSyncStatus {
+    let mods_dir = mc_dir.join("mods");
+    let instance_exists = mc_dir.exists() && mods_dir.exists();
+    if !instance_exists {
+        return ModSyncStatus {
+            instance_exists: false,
+            ..Default::default()
+        };
+    }
+
+    let manifest = ManagedModsManifest::load(&mods_dir);
+    let manifest_by_slug: HashMap<String, String> = manifest
+        .managed_files
+        .iter()
+        .map(|e| (e.slug.to_ascii_lowercase(), e.filename.to_ascii_lowercase()))
+        .collect();
+    let manifest_files: HashSet<String> = manifest
+        .managed_files
+        .iter()
+        .map(|e| e.filename.to_ascii_lowercase())
+        .collect();
+
+    let existing_jars = list_jar_filenames(&mods_dir);
+    let existing_lower: HashSet<String> = existing_jars
+        .iter()
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+
+    let mut desired_lower: HashSet<String> = HashSet::new();
+    let mut to_add = Vec::new();
+    let mut to_update = Vec::new();
+    let mut up_to_date_count = 0usize;
+
+    for m in desired_mods {
+        if !m.enabled {
+            continue;
+        }
+        let safe_name = match sanitize_jar_filename(&m.filename) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let target_lower = safe_name.to_ascii_lowercase();
+        desired_lower.insert(target_lower.clone());
+
+        let target_path = mods_dir.join(&safe_name);
+        if target_path.exists() {
+            let matches_sha = sha256_file_hex(&target_path)
+                .map(|h| h.eq_ignore_ascii_case(&m.sha256))
+                .unwrap_or(false);
+            if matches_sha {
+                up_to_date_count += 1;
+            } else {
+                to_update.push(m.display_name.clone());
+            }
+            continue;
+        }
+
+        let slug_lower = m.slug.to_ascii_lowercase();
+        let has_manifest_old = manifest_by_slug
+            .get(&slug_lower)
+            .map(|prev| existing_lower.contains(prev))
+            .unwrap_or(false);
+        let prefixes = managed_prefixes_for_slug(&m.slug);
+        let has_prefix_old = existing_jars.iter().any(|jar| {
+            let jl = jar.to_ascii_lowercase();
+            jl != target_lower && prefixes.iter().any(|p| jl.starts_with(p))
+        });
+
+        if has_manifest_old || has_prefix_old {
+            to_update.push(m.display_name.clone());
+        } else {
+            to_add.push(m.display_name.clone());
+        }
+    }
+
+    let mut to_remove = Vec::new();
+    for jar in &existing_jars {
+        let jl = jar.to_ascii_lowercase();
+        if desired_lower.contains(&jl) {
+            continue;
+        }
+        if manifest_files.contains(&jl) || is_known_managed_jar_name(jar) || is_mod_blocked(jar) {
+            to_remove.push(jar.clone());
+        }
+    }
+
+    ModSyncStatus {
+        instance_exists: true,
+        to_add,
+        to_update,
+        to_remove,
+        up_to_date_count,
+    }
+}
+
+/// Synchronizes `<mc_dir>/mods/` with the desired curated mod list:
+/// - Removes obsolete, superseded, removed-from-catalog, and blocked managed jars (leaving custom user jars intact).
+/// - Downloads and strictly SHA-256 + SHA-512 verifies missing or updated jars.
+/// - Writes `.crp-managed-mods.json` to track installed managed files across optimizer updates.
+pub fn sync_curated_mods(
     mc_dir: &Path,
     mods: &[CuratedMod],
-) -> Result<ModInstallReport, ModInstallError> {
+) -> Result<ModSyncReport, ModInstallError> {
     let mods_dir = mc_dir.join("mods");
     fs::create_dir_all(&mods_dir).map_err(|e| ModInstallError::Io(e.to_string()))?;
 
+    let prev_status = inspect_instance_mod_sync(mc_dir, mods);
+    let update_names: HashSet<String> = prev_status.to_update.iter().cloned().collect();
+
+    let mut report = ModSyncReport::default();
+    for obsolete_name in &prev_status.to_remove {
+        let path = mods_dir.join(obsolete_name);
+        if path.is_file() {
+            match fs::remove_file(&path) {
+                Ok(()) => report.removed.push(obsolete_name.clone()),
+                Err(e) => report
+                    .errors
+                    .push(format!("Nu s-a putut șterge {}: {}", obsolete_name, e)),
+            }
+        }
+    }
+
     let client =
         build_strict_client(DOWNLOAD_ALLOWED_HOSTS, 60).map_err(|_| ModInstallError::Network)?;
-    let mut report = ModInstallReport::default();
+    let mut managed_entries: Vec<ManagedModEntry> = Vec::new();
 
     for m in mods {
         if !m.enabled {
@@ -474,7 +799,6 @@ pub fn install_curated_mods(
         };
 
         let target_path = mods_dir.join(&safe_name);
-        // Skip re-downloading if already present with exact verified SHA-256
         if target_path.exists() {
             if let Ok(existing) = fs::read(&target_path) {
                 if verify_sha256_bytes(&existing, &m.sha256).is_ok()
@@ -482,8 +806,13 @@ pub fn install_curated_mods(
                 {
                     remove_superseded_managed_jars(&mods_dir, &m.slug, &safe_name);
                     report
-                        .installed
-                        .push(format!("{} ({} - deja verificat)", m.display_name, safe_name));
+                        .unchanged
+                        .push(format!("{} ({})", m.display_name, safe_name));
+                    managed_entries.push(ManagedModEntry {
+                        slug: m.slug.clone(),
+                        filename: safe_name,
+                        sha256: m.sha256.clone(),
+                    });
                     continue;
                 }
             }
@@ -511,9 +840,17 @@ pub fn install_curated_mods(
                         report.errors.push(format!("{}: {}", m.display_name, e));
                     } else {
                         remove_superseded_managed_jars(&mods_dir, &m.slug, &safe_name);
-                        report
-                            .installed
-                            .push(format!("{} ({})", m.display_name, safe_name));
+                        let label = format!("{} ({})", m.display_name, safe_name);
+                        if update_names.contains(&m.display_name) {
+                            report.updated.push(label);
+                        } else {
+                            report.added.push(label);
+                        }
+                        managed_entries.push(ManagedModEntry {
+                            slug: m.slug.clone(),
+                            filename: safe_name,
+                            sha256: m.sha256.clone(),
+                        });
                     }
                 }
                 Err(_) => report
@@ -526,15 +863,36 @@ pub fn install_curated_mods(
         }
     }
 
+    let manifest = ManagedModsManifest {
+        schema_version: 1,
+        optimizer_version: env!("CARGO_PKG_VERSION").to_string(),
+        managed_files: managed_entries,
+    };
+    manifest.save(&mods_dir)?;
+
     Ok(report)
 }
 
+/// Downloads and strictly SHA-256 + SHA-512 verifies every selected pinned mod into `<mc_dir>/mods/`.
+pub fn install_curated_mods(
+    mc_dir: &Path,
+    mods: &[CuratedMod],
+) -> Result<ModInstallReport, ModInstallError> {
+    let sync = sync_curated_mods(mc_dir, mods)?;
+    let mut installed = sync.added;
+    installed.extend(sync.updated);
+    Ok(ModInstallReport {
+        installed,
+        skipped: sync.unchanged,
+        errors: sync.errors,
+    })
+}
+
 fn remove_superseded_managed_jars(mods_dir: &Path, slug: &str, keep_filename: &str) {
-    let prefix = match slug {
-        "crppackoptimizer" => "crppackoptimizer-",
-        "fastboot26" => "fastboot26-",
-        _ => return,
-    };
+    let prefixes = managed_prefixes_for_slug(slug);
+    if prefixes.is_empty() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(mods_dir) else {
         return;
     };
@@ -547,7 +905,7 @@ fn remove_superseded_managed_jars(mods_dir: &Path, slug: &str, keep_filename: &s
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if lower.starts_with(prefix)
+        if prefixes.iter().any(|p| lower.starts_with(p))
             && lower.ends_with(".jar")
             && !name.eq_ignore_ascii_case(keep_filename)
         {
@@ -678,5 +1036,67 @@ mod tests {
     fn sanitize_jar_filename_rejects_non_jar() {
         assert!(sanitize_jar_filename("sodium-fabric-0.9.4-beta.2+mc26.3.jar").is_ok());
         assert!(sanitize_jar_filename("not_a_jar.exe").is_err());
+    }
+
+    #[test]
+    fn inspect_and_sync_detects_added_updated_removed_and_preserves_user_mods() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods_dir = dir.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+
+        fs::write(mods_dir.join("crppackoptimizer-1.4.0.jar"), b"old_crp").unwrap();
+        fs::write(mods_dir.join("c2me-fabric-0.3.0.jar"), b"old_c2me").unwrap();
+        fs::write(mods_dir.join("immediatelyfast-1.3.0.jar"), b"blocked").unwrap();
+        fs::write(mods_dir.join("old-retired-mod.jar"), b"retired").unwrap();
+        fs::write(mods_dir.join("my-custom-minimap.jar"), b"user_mod").unwrap();
+
+        let manifest = ManagedModsManifest {
+            schema_version: 1,
+            optimizer_version: "1.0.7".into(),
+            managed_files: vec![
+                ManagedModEntry {
+                    slug: "crppackoptimizer".into(),
+                    filename: "crppackoptimizer-1.4.0.jar".into(),
+                    sha256: "0".repeat(64),
+                },
+                ManagedModEntry {
+                    slug: "retired-mod".into(),
+                    filename: "old-retired-mod.jar".into(),
+                    sha256: "1".repeat(64),
+                },
+            ],
+        };
+        manifest.save(&mods_dir).unwrap();
+
+        let desired = default_curated_mods();
+        let status = inspect_instance_mod_sync(dir.path(), &desired);
+        assert!(status.instance_exists);
+        assert!(status.needs_sync());
+        assert!(status.to_update.iter().any(|n| n == "CRP Pack Optimizer"));
+        assert!(status.to_add.iter().any(|n| n == "Sodium"));
+        assert!(status.to_remove.iter().any(|n| n == "crppackoptimizer-1.4.0.jar"));
+        assert!(status.to_remove.iter().any(|n| n == "c2me-fabric-0.3.0.jar"));
+        assert!(status.to_remove.iter().any(|n| n == "immediatelyfast-1.3.0.jar"));
+        assert!(status.to_remove.iter().any(|n| n == "old-retired-mod.jar"));
+        assert!(!status.to_remove.iter().any(|n| n == "my-custom-minimap.jar"));
+        assert!(status.summary_ro().contains("De sincronizat:"));
+    }
+
+    #[test]
+    fn manifest_roundtrip_tracks_managed_files_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods_dir = dir.path().join("mods");
+        let manifest = ManagedModsManifest {
+            schema_version: 1,
+            optimizer_version: "1.0.9".into(),
+            managed_files: vec![ManagedModEntry {
+                slug: "fastboot26".into(),
+                filename: "fastboot26-1.0.1.jar".into(),
+                sha256: "fc0fd375c2fba6b077579ab913610c993b121b4bffa4e94fa8179d08af85e63c".into(),
+            }],
+        };
+        manifest.save(&mods_dir).unwrap();
+        let loaded = ManagedModsManifest::load(&mods_dir);
+        assert_eq!(loaded, manifest);
     }
 }

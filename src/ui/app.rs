@@ -27,8 +27,9 @@ use crate::minecraft::java::{
 };
 use crate::minecraft::launchers::{detect_launchers, DetectedLauncher, EnvRoots, CRP_INSTANCE_NAME};
 use crate::minecraft::mods::{
-    curated_mods_for_ultra_low, fetch_fabric_loader_profile_json, install_curated_mods,
-    CuratedMod, TARGET_FABRIC_LOADER, TARGET_MC_VERSION,
+    curated_mods_for_ultra_low, fetch_fabric_loader_profile_json, inspect_instance_mod_sync,
+    install_curated_mods, sync_curated_mods, CuratedMod, ModSyncStatus, TARGET_FABRIC_LOADER,
+    TARGET_MC_VERSION,
 };
 use crate::minecraft::presets::{
     apply_minecraft_presets_for_system_with_resolution, apply_world_resolution_config,
@@ -192,6 +193,7 @@ enum BgEvent {
         result: Result<String, String>,
     },
     ModsInstalled(Result<String, String>),
+    ModsSynced(Result<String, String>),
     SingleLauncherInstallFinished(SingleLauncherInstallResult),
     UpdateChecked {
         result: Result<Option<UpdateInfo>, String>,
@@ -258,6 +260,7 @@ pub struct OptimizerApp {
     world_res_feedback: Option<String>,
     launcher_install_summary: Option<Vec<String>>,
     launcher_install_warnings: Vec<String>,
+    mod_sync_status: ModSyncStatus,
     preview_source: Option<PreviewSource>,
     preview_textures: HashMap<u8, TextureHandle>,
 
@@ -405,6 +408,7 @@ impl OptimizerApp {
         }
 
         let curated_mods = curated_mods_for_ultra_low(preset_tier == PresetTier::UltraLow);
+        let mod_sync_status = inspect_instance_mod_sync(std::path::Path::new(&custom_mc_dir), &curated_mods);
         let app = Self {
             paths,
             sys_info,
@@ -451,6 +455,7 @@ impl OptimizerApp {
             world_res_feedback: None,
             launcher_install_summary: None,
             launcher_install_warnings: Vec::new(),
+            mod_sync_status,
             preview_source,
             preview_textures: HashMap::new(),
             clean_preview: None,
@@ -558,8 +563,14 @@ impl OptimizerApp {
         PathBuf::from(self.custom_mc_dir.trim())
     }
 
+    fn refresh_mod_sync_status(&mut self) {
+        let mc_dir = self.current_mc_dir();
+        self.mod_sync_status = inspect_instance_mod_sync(&mc_dir, &self.curated_mods);
+    }
+
     fn sync_world_resolution_from_disk(&mut self) {
         let mc_dir = self.current_mc_dir();
+        self.mod_sync_status = inspect_instance_mod_sync(&mc_dir, &self.curated_mods);
         let disk_cfg = read_world_resolution_from_mc_dir(&mc_dir);
         self.world_res_loaded_from_disk = disk_cfg.is_some();
         if self.world_res_user_customized {
@@ -930,9 +941,18 @@ impl OptimizerApp {
                 }
                 BgEvent::ModsInstalled(res) => {
                     self.busy_label = None;
+                    self.refresh_mod_sync_status();
                     match res {
                         Ok(msg) => self.push_status(msg),
                         Err(err) => self.push_status(format!("Instalare moduri: {}", err)),
+                    }
+                }
+                BgEvent::ModsSynced(res) => {
+                    self.busy_label = None;
+                    self.refresh_mod_sync_status();
+                    match res {
+                        Ok(msg) => self.push_status(msg),
+                        Err(err) => self.push_status(format!("Actualizare moduri: {}", err)),
                     }
                 }
                 BgEvent::SingleLauncherInstallFinished(res) => {
@@ -946,6 +966,7 @@ impl OptimizerApp {
                     self.launcher_install_summary = Some(res.summary_lines);
                     self.launcher_install_warnings = res.warnings;
                     self.save_backups();
+                    self.refresh_mod_sync_status();
                     self.push_status(format!(
                         "Gata! Apoi deschide launcher-ul și pornește '{}'.",
                         CRP_INSTANCE_NAME
@@ -1347,6 +1368,59 @@ impl OptimizerApp {
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::ModsInstalled(res));
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn trigger_sync_instance_mods(&mut self, ctx: &egui::Context, sync_all_detected: bool) {
+        if !self.guard_can_modify() || self.busy_label.is_some() {
+            return;
+        }
+        let selected = self.curated_mods.clone();
+        let mut target_dirs: Vec<PathBuf> = Vec::new();
+        let current = self.current_mc_dir();
+        if current.join("mods").exists() || !sync_all_detected {
+            target_dirs.push(current);
+        }
+        if sync_all_detected {
+            for l in &self.launchers {
+                if l.detected_on_disk && !l.kind.is_locked_client() && l.game_dir.join("mods").exists() {
+                    let key = l.game_dir.to_string_lossy().to_ascii_lowercase();
+                    let exists = target_dirs
+                        .iter()
+                        .any(|d| d.to_string_lossy().to_ascii_lowercase() == key);
+                    if !exists {
+                        target_dirs.push(l.game_dir.clone());
+                    }
+                }
+            }
+        }
+        if target_dirs.is_empty() {
+            self.push_status("Nu există încă o instanță 'crpoptimizer' de actualizat.");
+            return;
+        }
+        self.busy_label = Some("Se actualizează modurile instanței 'crpoptimizer'...".into());
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        thread::spawn(move || {
+            let mut summaries = Vec::new();
+            let mut first_err: Option<String> = None;
+            for dir in target_dirs {
+                match sync_curated_mods(&dir, &selected) {
+                    Ok(rep) => summaries.push(format!("{}: {}", dir.display(), rep.summary_ro())),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+            let outcome = if !summaries.is_empty() {
+                Ok(summaries.join(" | "))
+            } else {
+                Err(first_err.unwrap_or_else(|| "Eroare necunoscută la sincronizare.".into()))
+            };
+            let _ = tx.send(BgEvent::ModsSynced(outcome));
             egui_ctx.request_repaint();
         });
     }
@@ -2444,6 +2518,54 @@ impl OptimizerApp {
             ui.add_space(10.0);
 
             // 2.5 Official GPU Driver Updater Card (NVIDIA / AMD / Intel)
+            if self.mod_sync_status.instance_exists && self.mod_sync_status.needs_sync() {
+                let busy = self.busy_label.is_some();
+                let sync_summary = self.mod_sync_status.summary_ro();
+                tip_card(ui, true, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    display_text(
+                                        format!("Actualizare moduri pentru '{}'", CRP_INSTANCE_NAME),
+                                        15.5,
+                                    )
+                                    .color(CYAN),
+                                );
+                                badge_pill(ui, "Disponibilă", BadgeTone::Warning);
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} (modurile tale personalizate rămân intacte).",
+                                    sync_summary
+                                ))
+                                .size(12.0)
+                                .color(INK_2),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    pixel_button_sized(
+                                        ui,
+                                        "Actualizează modurile acum",
+                                        PixelBtnKind::Primary,
+                                        Vec2::new(230.0, 38.0),
+                                        13.5,
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                self.trigger_sync_instance_mods(ui.ctx(), true);
+                            }
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+            }
+
             self.render_gpu_drivers_card(ui);
 
             ui.add_space(10.0);
@@ -3179,17 +3301,64 @@ impl OptimizerApp {
                         self.trigger_install_single_launcher(ui.ctx());
                     }
 
-                    if is_ready || self.installed_javaw.is_some() {
-                        badge_pill(
-                            ui,
-                            &format!(
-                                "Apoi deschide launcher-ul și pornește '{}'.",
-                                CRP_INSTANCE_NAME
-                            ),
-                            BadgeTone::Success,
-                        );
+                    let can_sync = !busy && self.mod_sync_status.instance_exists;
+                    let sync_btn_kind = if self.mod_sync_status.needs_sync() {
+                        PixelBtnKind::Primary
+                    } else {
+                        PixelBtnKind::Stone
+                    };
+                    if ui
+                        .add_enabled_ui(can_sync, |ui| {
+                            pixel_button_sized(
+                                ui,
+                                "Actualizează modurile instanței",
+                                sync_btn_kind,
+                                Vec2::new(250.0, 42.0),
+                                13.5,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.trigger_sync_instance_mods(ui.ctx(), false);
                     }
                 });
+
+                ui.add_space(6.0);
+                if self.mod_sync_status.instance_exists {
+                    ui.horizontal_wrapped(|ui| {
+                        if self.mod_sync_status.needs_sync() {
+                            badge_pill(ui, "Actualizare moduri disponibilă", BadgeTone::Warning);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} (modurile adăugate de tine nu sunt șterse).",
+                                    self.mod_sync_status.summary_ro()
+                                ))
+                                .size(12.0)
+                                .color(INK_2),
+                            );
+                        } else if self.mod_sync_status.up_to_date_count > 0 {
+                            badge_pill(ui, "Moduri la zi", BadgeTone::Success);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Apoi deschide launcher-ul și pornește '{}'.",
+                                    CRP_INSTANCE_NAME
+                                ))
+                                .size(12.0)
+                                .color(SUCCESS),
+                            );
+                        }
+                    });
+                } else if is_ready || self.installed_javaw.is_some() {
+                    badge_pill(
+                        ui,
+                        &format!(
+                            "Apoi deschide launcher-ul și pornește '{}'.",
+                            CRP_INSTANCE_NAME
+                        ),
+                        BadgeTone::Success,
+                    );
+                }
 
                 if let Some(lines) = self.launcher_install_summary.clone() {
                     ui.add_space(8.0);
@@ -3469,14 +3638,23 @@ impl OptimizerApp {
                         .size(13.0)
                         .color(INK),
                     );
+                    let mut mods_changed = false;
                     for m in &mut self.curated_mods {
-                        ui.checkbox(
-                            &mut m.enabled,
-                            format!(
-                                "{} ({}) - {}",
-                                m.display_name, m.version_label, m.description_ro
-                            ),
-                        );
+                        if ui
+                            .checkbox(
+                                &mut m.enabled,
+                                format!(
+                                    "{} ({}) - {}",
+                                    m.display_name, m.version_label, m.description_ro
+                                ),
+                            )
+                            .changed()
+                        {
+                            mods_changed = true;
+                        }
+                    }
+                    if mods_changed {
+                        self.refresh_mod_sync_status();
                     }
                 });
             });
