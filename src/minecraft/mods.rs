@@ -53,7 +53,7 @@ pub fn is_mod_blocked(slug_or_name: &str) -> bool {
         .any(|blocked| lower == *blocked || lower.contains(blocked))
 }
 
-/// Returns the 20 verified Fabric 26.3 performance mods with pinned official URLs and
+/// Returns the 21 verified Fabric 26.3 performance mods with pinned official URLs and
 /// SHA-256 / SHA-512 checksums. On Ultra-Low systems (<= 4.5 GB RAM), non-essential UI/helper
 /// mods (`debugify`, `modmenu`, `reeses-sodium-options`, `language-reload`) are unchecked by
 /// default to save RAM while staying freely toggleable.
@@ -87,12 +87,24 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
         CuratedMod {
             slug: "crppackoptimizer".into(),
             display_name: "CRP Pack Optimizer".into(),
-            version_label: "1.2.0".into(),
-            description_ro: "Mod oficial Cartier RP pentru încărcare rapidă și stabilă a texturilor și shaderelor.".into(),
-            filename: "crppackoptimizer-1.2.0.jar".into(),
-            download_url: "https://github.com/VgamerV3/crppackoptimizer/releases/download/v1.2.0/crppackoptimizer-1.2.0.jar".into(),
-            sha256: "19b2368ef1fb5a0147c96f74570f20169bdc9b7963ca2a3f1ffecb00443ffefd".into(),
-            sha512: "6d696c7bc3e562dc5dcf454f79d32e692b15956c09c7d9d8e48e3285441407862cca4819a1359f566a56bc3d6d11a3104d7d3aa96e760212743150738abeff53".into(),
+            version_label: "1.4.0".into(),
+            description_ro: "Mod oficial Cartier RP pentru încărcare rapidă a texturilor, optimizări GL 4.0 și randare adaptivă pe sisteme slabe.".into(),
+            filename: "crppackoptimizer-1.4.0.jar".into(),
+            download_url: "https://github.com/VgamerV3/crppackoptimizer/releases/download/v1.4.0/crppackoptimizer-1.4.0.jar".into(),
+            sha256: "df51ce3901ba17ceb68b716f178ec0bbacb017500621bb22ec49c107fbad889a".into(),
+            sha512: "daac0c65f677ec6b39f87bd9a5c64cd0464548c699c67fb2254b1b97c4b4c9026d49efa2d55812d089172ffe2010c0f8e6873303e795f303dd4d5c6d62b4da84".into(),
+            optional_low_ram: false,
+            enabled: true,
+        },
+        CuratedMod {
+            slug: "fastboot26".into(),
+            display_name: "FastBoot26".into(),
+            version_label: "1.0.0".into(),
+            description_ro: "Accelerare pornire Minecraft 26.3 și inițializare rapidă DataFixerUpper pe toate sistemele.".into(),
+            filename: "fastboot26-1.0.0.jar".into(),
+            download_url: "https://github.com/VgamerV3/fastboot26/releases/download/v1.0.0/fastboot26-1.0.0.jar".into(),
+            sha256: "dc7e8b19fc4e9a6a81e4e46e768cb2390fcaff6f4463c45922af9796ef70812a".into(),
+            sha512: "6351948046d231648b84f487a947515c14dc1a361ce042742be5bf2b567eba071c299b6f5ae6fb37628dddc5e0325ca3a729ea0b900b5cfebf1f016e5eca7222".into(),
             optional_low_ram: false,
             enabled: true,
         },
@@ -418,6 +430,7 @@ pub fn install_curated_mods(
                 if verify_sha256_bytes(&existing, &m.sha256).is_ok()
                     && verify_sha512_bytes(&existing, &m.sha512).is_ok()
                 {
+                    remove_superseded_managed_jars(&mods_dir, &m.slug, &safe_name);
                     report
                         .installed
                         .push(format!("{} ({} - deja verificat)", m.display_name, safe_name));
@@ -447,6 +460,7 @@ pub fn install_curated_mods(
                     if let Err(e) = fs::write(&target_path, &bytes) {
                         report.errors.push(format!("{}: {}", m.display_name, e));
                     } else {
+                        remove_superseded_managed_jars(&mods_dir, &m.slug, &safe_name);
                         report
                             .installed
                             .push(format!("{} ({})", m.display_name, safe_name));
@@ -465,6 +479,33 @@ pub fn install_curated_mods(
     Ok(report)
 }
 
+fn remove_superseded_managed_jars(mods_dir: &Path, slug: &str, keep_filename: &str) {
+    let prefix = match slug {
+        "crppackoptimizer" => "crppackoptimizer-",
+        "fastboot26" => "fastboot26-",
+        _ => return,
+    };
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(prefix)
+            && lower.ends_with(".jar")
+            && !name.eq_ignore_ascii_case(keep_filename)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 fn sanitize_jar_filename(raw: &str) -> Result<String, ModInstallError> {
     let name = Path::new(raw)
         .file_name()
@@ -481,11 +522,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn curated_mod_list_has_20_verified_mods_and_excludes_blocked() {
+    fn curated_mod_list_has_21_verified_mods_and_excludes_blocked() {
         let mods = default_curated_mods();
-        assert_eq!(mods.len(), 20);
+        assert_eq!(mods.len(), 21);
         assert!(mods.iter().all(|m| m.slug != "c2me-fabric"));
         assert!(mods.iter().all(|m| m.slug != "placeholder-api"));
+        let crp = mods.iter().find(|m| m.slug == "crppackoptimizer").unwrap();
+        assert_eq!(crp.version_label, "1.4.0");
+        assert_eq!(crp.filename, "crppackoptimizer-1.4.0.jar");
+        assert_eq!(
+            crp.sha256,
+            "df51ce3901ba17ceb68b716f178ec0bbacb017500621bb22ec49c107fbad889a"
+        );
+        let fb = mods.iter().find(|m| m.slug == "fastboot26").unwrap();
+        assert_eq!(fb.version_label, "1.0.0");
+        assert_eq!(fb.filename, "fastboot26-1.0.0.jar");
+        assert_eq!(
+            fb.sha256,
+            "dc7e8b19fc4e9a6a81e4e46e768cb2390fcaff6f4463c45922af9796ef70812a"
+        );
         assert!(mods.iter().any(|m| m.slug == "ixeris"));
         assert!(mods.iter().any(|m| m.slug == "rsls"));
         assert!(mods.iter().any(|m| m.slug == "cloth-config"));
@@ -529,13 +584,37 @@ mod tests {
             let m = low_ram_mods.iter().find(|m| m.slug == dropped).unwrap();
             assert!(!m.enabled, "{} should be disabled on <= 4.5 GB", dropped);
         }
-        for kept in ["cloth-config", "fabric-api", "scalablelux", "ixeris", "rsls"] {
+        for kept in [
+            "crppackoptimizer",
+            "fastboot26",
+            "cloth-config",
+            "fabric-api",
+            "scalablelux",
+            "ixeris",
+            "rsls",
+        ] {
             let m = low_ram_mods.iter().find(|m| m.slug == kept).unwrap();
             assert!(m.enabled, "{} must stay enabled on UltraLow", kept);
         }
 
         let high_ram_mods = curated_mods_for_system(16384);
         assert!(high_ram_mods.iter().all(|m| m.enabled));
+    }
+
+    #[test]
+    fn remove_superseded_managed_jars_keeps_current_and_unrelated_mods() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_crp = dir.path().join("crppackoptimizer-1.2.0.jar");
+        let new_crp = dir.path().join("crppackoptimizer-1.4.0.jar");
+        let other = dir.path().join("sodium-fabric.jar");
+        fs::write(&old_crp, b"old").unwrap();
+        fs::write(&new_crp, b"new").unwrap();
+        fs::write(&other, b"other").unwrap();
+
+        remove_superseded_managed_jars(dir.path(), "crppackoptimizer", "crppackoptimizer-1.4.0.jar");
+        assert!(!old_crp.exists());
+        assert!(new_crp.exists());
+        assert!(other.exists());
     }
 
     #[test]

@@ -203,6 +203,33 @@ pub fn all_tweaks() -> Vec<TweakDef> {
 
         // --- Network & Latency ---
         TweakDef {
+            id: "optimize_tcp_nodelay_ack",
+            name_ro: "Dezactivare Nagle și Delayed ACK (TCPNoDelay)",
+            description_ro: "Configurează TcpAckFrequency=1, TCPNoDelay=1 și TcpDelAckTicks=0 pe interfețele IPv4 active pentru a elimina întârzierile de 40-200 ms la pachetele mici de joc și voice chat.",
+            category: TweakCategory::NetworkAndLatency,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "optimize_wifi_nic_power_latency",
+            name_ro: "Dezactivare moduri economisire NIC / Wi-Fi (EEE, PSM, SMPS)",
+            description_ro: "Dezactivează economisirea agresivă pe adaptoarele Ethernet și Wi-Fi compatibile (EEE, Green Ethernet, ULP, uAPSD, MIMO SMPS) strict unde driverul expune parametrul în Ndi\\params, eliminând vârfurile de latență.",
+            category: TweakCategory::NetworkAndLatency,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
+            id: "optimize_tcp_stack_autotuning",
+            name_ro: "Optimizare stivă TCP Windows (Auto-Tuning, RSS, RSC Off)",
+            description_ro: "Configurează netsh int tcp (autotuninglevel=normal, rss=enabled, rsc=disabled) pentru a elimina vârfurile de 15-50 ms cauzate de RSC pe Wi-Fi, fără a modifica ECN (sigur pentru Digi PPPoE).",
+            category: TweakCategory::NetworkAndLatency,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+        },
+        TweakDef {
             id: "optimize_smb",
             name_ro: "Optimizare protocol SMB",
             description_ro: "Optimizeaza parametrii LanmanServer si LanmanWorkstation pentru transferuri de retea fara limitari artificiale de banda.",
@@ -222,8 +249,8 @@ pub fn all_tweaks() -> Vec<TweakDef> {
         },
         TweakDef {
             id: "maximize_nic_buffers",
-            name_ro: "Maximizare buffere Receive si Transmit (NIC)",
-            description_ro: "Seteaza bufferele de receptie si transmisie ale placii de retea la valoarea maxima suportata de driver pentru a preveni pierderea pachetelor.",
+            name_ro: "Optimizare buffer Receive (NIC, maxim 1024 fără TX bufferbloat)",
+            description_ro: "Crește *ReceiveBuffers până la min(maxim driver, 1024) pentru a preveni pierderea pachetelor fără a mări *TransmitBuffers (evită bufferbloat-ul local +5-35 ms pe voice chat și joc).",
             category: TweakCategory::NetworkAndLatency,
             risk: RiskLevel::Safe,
             recommended: true,

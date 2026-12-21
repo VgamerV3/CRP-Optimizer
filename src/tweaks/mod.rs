@@ -10,7 +10,8 @@ use catalog::{all_tweaks, TweakDef};
 use ops::{
     apply_defender_minecraft_exclusions, apply_msi_mode_on_gpu_and_nic,
     apply_nic_interrupt_steering_off, apply_nic_max_buffers, apply_ntfs_disable_last_access,
-    apply_registry_value, disable_scheduled_task, restore_entry, set_service_start_type,
+    apply_registry_value, apply_tcp_nodelay_ack, apply_tcp_stack_autotuning,
+    apply_wifi_nic_power_latency, disable_scheduled_task, restore_entry, set_service_start_type,
     stop_onedrive_process_only, stop_service_best_effort, TweakOpError,
 };
 
@@ -735,6 +736,18 @@ fn execute_tweak_ops(tweak_id: &str, sys: &SystemInfo) -> Result<Vec<BackupEntry
             )?);
         }
 
+        "optimize_tcp_nodelay_ack" => {
+            entries.extend(apply_tcp_nodelay_ack()?);
+        }
+
+        "optimize_wifi_nic_power_latency" => {
+            entries.extend(apply_wifi_nic_power_latency()?);
+        }
+
+        "optimize_tcp_stack_autotuning" => {
+            entries.extend(apply_tcp_stack_autotuning()?);
+        }
+
         "disable_dynamic_interrupt_steering" => {
             entries.extend(apply_nic_interrupt_steering_off()?);
         }
@@ -936,5 +949,52 @@ mod tests {
         let (reverted, errs) = revert_all_tweaks(&mut state);
         assert!(errs.is_empty());
         assert_eq!(reverted, 7);
+    }
+
+    #[test]
+    fn tcp_wifi_low_latency_tweaks_are_recommended_and_reversible() {
+        let sys = mock_sys(GpuVendor::Intel, false, 8192);
+        let mut state = BackupState::default();
+
+        for id in [
+            "optimize_tcp_nodelay_ack",
+            "optimize_wifi_nic_power_latency",
+            "optimize_tcp_stack_autotuning",
+            "maximize_nic_buffers",
+        ] {
+            let def = find_tweak(id).unwrap();
+            assert!(def.recommended, "{} should be recommended", id);
+            assert!(def.applicability(&sys).0);
+            apply_tweak(id, &sys, &mut state).unwrap();
+        }
+
+        // Verify maximize_nic_buffers never touches *TransmitBuffers
+        let nic_snap = state.tweaks.get("maximize_nic_buffers").unwrap();
+        assert!(nic_snap.entries.iter().all(|e| match e {
+            BackupEntry::Registry(r) => r.value_name != "*TransmitBuffers",
+            _ => true,
+        }));
+
+        // Verify TCP stack autotuning records CommandBackup entries without touching ECN
+        let tcp_snap = state.tweaks.get("optimize_tcp_stack_autotuning").unwrap();
+        let targets: Vec<&str> = tcp_snap
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                BackupEntry::Command(c) if c.kind == "netsh_tcp_global" => Some(c.target.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!targets.is_empty());
+        assert!(targets
+            .iter()
+            .all(|t| matches!(*t, "autotuninglevel" | "rss" | "rsc")));
+        assert!(!targets.contains(&"ecncapability"));
+        #[cfg(not(windows))]
+        assert_eq!(targets, vec!["autotuninglevel", "rss", "rsc"]);
+
+        let (reverted, errs) = revert_all_tweaks(&mut state);
+        assert!(errs.is_empty());
+        assert_eq!(reverted, 4);
     }
 }

@@ -1867,7 +1867,7 @@ impl OptimizerApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Pregătește întregul PC și clientul Minecraft printr-un singur click: Punct de Restaurare Windows, actualizare oficială driver GPU (NVIDIA / AMD / Intel), optimizări Windows sigure, Adoptium Temurin Java 25 + GPU High-Performance, Fabric 26.3 + 20 de moduri (inclusiv crppackoptimizer 1.2.0), preset grafic echilibrat și curățare sigură.",
+                        "Pregătește întregul PC și clientul Minecraft printr-un singur click: Punct de Restaurare Windows, actualizare oficială driver GPU (NVIDIA / AMD / Intel), optimizări Windows sigure, Adoptium Temurin Java 25 + GPU High-Performance, Fabric 26.3 + 21 de moduri (inclusiv crppackoptimizer 1.4.0 și fastboot26 1.0.0), preset grafic echilibrat și curățare sigură.",
                     )
                     .size(13.0)
                     .color(INK_2),
@@ -2878,7 +2878,7 @@ impl OptimizerApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Toate cele 20 de moduri sunt verificate pentru Fabric 26.3 (inclusiv crppackoptimizer 1.2.0) și descărcate oficial cu verificare strictă SHA-256 și SHA-512. ImmediatelyFast și EntityCulling sunt excluse permanent pentru compatibilitate.",
+                        "Toate cele 21 de moduri sunt verificate pentru Fabric 26.3 (inclusiv crppackoptimizer 1.4.0 și fastboot26 1.0.0) și descărcate oficial cu verificare strictă SHA-256 și SHA-512. ImmediatelyFast și EntityCulling sunt excluse permanent pentru compatibilitate.",
                     )
                     .size(12.5)
                     .color(INK_2),
@@ -2916,7 +2916,7 @@ impl OptimizerApp {
                 });
 
                 ui.add_space(6.0);
-                ui.collapsing("Opțiuni avansate (lista completă a celor 20 de moduri)", |ui| {
+                ui.collapsing("Opțiuni avansate (lista completă a celor 21 de moduri)", |ui| {
                     for m in &mut self.curated_mods {
                         ui.checkbox(
                             &mut m.enabled,

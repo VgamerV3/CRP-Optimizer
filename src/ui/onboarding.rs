@@ -763,7 +763,7 @@ fn render_step_3_minecraft(ui: &mut Ui) {
         slot_tile(
             &mut cols[0],
             "3. FABRIC & MODURI",
-            &format!("Fabric {} (MC {}) + 20 moduri", TARGET_FABRIC_LOADER, TARGET_MC_VERSION),
+            &format!("Fabric {} (MC {}) + 21 moduri", TARGET_FABRIC_LOADER, TARGET_MC_VERSION),
             SUCCESS,
         );
         slot_tile(
@@ -777,7 +777,7 @@ fn render_step_3_minecraft(ui: &mut Ui) {
     ui.add_space(10.0);
     ui.label(
         RichText::new(
-            "Include modul oficial Cartier RP crppackoptimizer 1.2.0, Sodium, Lithium, FerriteCore și ModernFix. ImmediatelyFast și EntityCulling sunt excluse permanent pentru stabilitate. Tastele, sensibilitatea și limba ta rămân intacte.",
+            "Include modurile oficiale Cartier RP crppackoptimizer 1.4.0 și fastboot26 1.0.0, Sodium, Lithium, FerriteCore și ModernFix. ImmediatelyFast și EntityCulling sunt excluse permanent pentru stabilitate. Tastele, sensibilitatea și limba ta rămân intacte.",
         )
         .size(12.5)
         .color(INK_2),
@@ -917,7 +917,7 @@ fn render_step_6_summary(ui: &mut Ui) {
         slot_tile(
             &mut cols[0],
             "3. MINECRAFT COMPLET",
-            "Java 25 + Fabric 26.3 + 20 moduri",
+            "Java 25 + Fabric 26.3 + 21 moduri",
             CYAN,
         );
         slot_tile(

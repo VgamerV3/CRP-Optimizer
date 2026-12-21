@@ -372,6 +372,14 @@ pub fn restore_command_backup(backup: &CommandBackup) -> Result<(), TweakOpError
                         .output();
                 }
             }
+        } else if backup.kind == "netsh_tcp_global"
+            && is_valid_netsh_tcp_setting(&backup.target, &backup.original_value)
+        {
+            let setting = format!("{}={}", backup.target, backup.original_value);
+            let _ = Command::new("netsh.exe")
+                .args(["int", "tcp", "set", "global", &setting])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
         }
         Ok(())
     }
@@ -445,8 +453,14 @@ pub fn apply_msi_mode_on_gpu_and_nic() -> Result<Vec<BackupEntry>, TweakOpError>
     }
 }
 
-/// Maximizes `*ReceiveBuffers` and `*TransmitBuffers` on installed physical network adapters
+/// Caps NIC `*ReceiveBuffers` to `min(driver_max, 1024)` to prevent excessive ring buffering.
+pub fn cap_nic_receive_buffers(driver_max: u32) -> u32 {
+    driver_max.min(1024)
+}
+
+/// Sets `*ReceiveBuffers` on installed physical network adapters to `min(driver_max, 1024)`
 /// by reading each adapter's own `Ndi\params\*ReceiveBuffers\max` limit.
+/// Intentionally leaves `*TransmitBuffers` untouched to prevent local TX bufferbloat (+5-35 ms).
 pub fn apply_nic_max_buffers() -> Result<Vec<BackupEntry>, TweakOpError> {
     #[cfg(windows)]
     {
@@ -470,16 +484,16 @@ pub fn apply_nic_max_buffers() -> Result<Vec<BackupEntry>, TweakOpError> {
             let Ok(adapter_key) = hklm.open_subkey(&adapter_path) else {
                 continue;
             };
-            for param in ["*ReceiveBuffers", "*TransmitBuffers"] {
-                let ndi_path = format!("Ndi\\params\\{}", param);
-                if let Ok(ndi_key) = adapter_key.open_subkey(&ndi_path) {
-                    if let Ok(max_str) = ndi_key.get_value::<String, _>("max") {
-                        if max_str.chars().all(|c| c.is_ascii_digit()) && !max_str.is_empty() {
+            if let Ok(ndi_key) = adapter_key.open_subkey("Ndi\\params\\*ReceiveBuffers") {
+                if let Ok(max_str) = ndi_key.get_value::<String, _>("max") {
+                    if let Ok(driver_max) = max_str.trim().parse::<u32>() {
+                        if driver_max > 0 {
+                            let target = cap_nic_receive_buffers(driver_max);
                             if let Ok(entry) = apply_registry_value(
                                 RegHive::Hklm,
                                 &adapter_path,
-                                param,
-                                &RegValueData::Sz(max_str),
+                                "*ReceiveBuffers",
+                                &RegValueData::Sz(target.to_string()),
                             ) {
                                 backups.push(entry);
                             }
@@ -493,20 +507,353 @@ pub fn apply_nic_max_buffers() -> Result<Vec<BackupEntry>, TweakOpError> {
 
     #[cfg(not(windows))]
     {
+        Ok(vec![BackupEntry::Registry(RegistryBackup {
+            hive: RegHive::Hklm,
+            subkey: "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}\\0001".into(),
+            value_name: "*ReceiveBuffers".into(),
+            existed: true,
+            original: Some(RegValueData::Sz("256".into())),
+        })])
+    }
+}
+
+/// Checks whether a Tcpip interface has an active IPv4 address (non-empty and not `0.0.0.0`).
+pub fn has_active_ipv4(dhcp_ip: Option<&str>, static_ips: &[String]) -> bool {
+    let is_valid = |s: &str| {
+        let t = s.trim();
+        !t.is_empty() && t != "0.0.0.0"
+    };
+    if dhcp_ip.map(is_valid).unwrap_or(false) {
+        return true;
+    }
+    static_ips.iter().any(|ip| is_valid(ip))
+}
+
+/// Disables Nagle's algorithm and TCP Delayed ACK on active IPv4 interfaces under
+/// `HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{GUID}`.
+pub fn apply_tcp_nodelay_ack() -> Result<Vec<BackupEntry>, TweakOpError> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+
+        let mut backups = Vec::new();
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let ifaces_root = "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces";
+
+        let Ok(ifaces_key) = hklm.open_subkey(ifaces_root) else {
+            return Ok(backups);
+        };
+
+        for guid in ifaces_key.enum_keys().flatten() {
+            let iface_path = format!("{}\\{}", ifaces_root, guid);
+            let Ok(iface_key) = hklm.open_subkey(&iface_path) else {
+                continue;
+            };
+
+            let dhcp_ip: Option<String> = iface_key.get_value("DhcpIPAddress").ok();
+            let static_ips: Vec<String> = match read_reg_value(&hklm, &iface_path, "IPAddress") {
+                Some(RegValueData::MultiSz(list)) => list,
+                Some(RegValueData::Sz(single)) => vec![single],
+                _ => Vec::new(),
+            };
+
+            if !has_active_ipv4(dhcp_ip.as_deref(), &static_ips) {
+                continue;
+            }
+
+            for (name, val) in [
+                ("TcpAckFrequency", 1u32),
+                ("TCPNoDelay", 1u32),
+                ("TcpDelAckTicks", 0u32),
+            ] {
+                if let Ok(entry) = apply_registry_value(
+                    RegHive::Hklm,
+                    &iface_path,
+                    name,
+                    &RegValueData::Dword(val),
+                ) {
+                    backups.push(entry);
+                }
+            }
+        }
+        Ok(backups)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let iface = "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\{00000000-0000-0000-0000-000000000001}";
         Ok(vec![
             BackupEntry::Registry(RegistryBackup {
                 hive: RegHive::Hklm,
-                subkey: "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}\\0001".into(),
-                value_name: "*ReceiveBuffers".into(),
-                existed: true,
-                original: Some(RegValueData::Sz("256".into())),
+                subkey: iface.into(),
+                value_name: "TcpAckFrequency".into(),
+                existed: false,
+                original: None,
             }),
             BackupEntry::Registry(RegistryBackup {
                 hive: RegHive::Hklm,
-                subkey: "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}\\0001".into(),
-                value_name: "*TransmitBuffers".into(),
+                subkey: iface.into(),
+                value_name: "TCPNoDelay".into(),
+                existed: false,
+                original: None,
+            }),
+            BackupEntry::Registry(RegistryBackup {
+                hive: RegHive::Hklm,
+                subkey: iface.into(),
+                value_name: "TcpDelAckTicks".into(),
+                existed: false,
+                original: None,
+            }),
+        ])
+    }
+}
+
+/// Ethernet EEE / GreenEthernet / ULP and Wi-Fi PSM parameters disabled (set to `"0"`)
+/// strictly when the exact `Ndi\params\<PARAM>` subkey exists on an adapter.
+pub const NIC_POWER_DISABLE_PARAMS: &[&str] = &[
+    "*EEE",
+    "EEE",
+    "AdvancedEEE",
+    "EnableGreenEthernet",
+    "GreenEthernet",
+    "GigaLite",
+    "ULPMode",
+    "PowerSavingMode",
+    "uAPSDSupport",
+];
+
+/// Disables latency-inducing Ethernet EEE/GreenEthernet/ULP and Wi-Fi PSM/SMPS power-saving
+/// parameters on `{4d36e972-e325-11ce-bfc1-08002be10318}\00xx` adapters strictly when the
+/// adapter driver exposes the exact `Ndi\params\<PARAM>` subkey.
+pub fn apply_wifi_nic_power_latency() -> Result<Vec<BackupEntry>, TweakOpError> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+
+        let mut backups = Vec::new();
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let net_class =
+            "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
+
+        let Ok(class_key) = hklm.open_subkey(net_class) else {
+            return Ok(backups);
+        };
+
+        for sub_name in class_key.enum_keys().flatten() {
+            if !sub_name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let adapter_path = format!("{}\\{}", net_class, sub_name);
+            let Ok(adapter_key) = hklm.open_subkey(&adapter_path) else {
+                continue;
+            };
+
+            for param in NIC_POWER_DISABLE_PARAMS {
+                let ndi_path = format!("Ndi\\params\\{}", param);
+                if adapter_key.open_subkey(&ndi_path).is_ok() {
+                    if let Ok(entry) = apply_registry_value(
+                        RegHive::Hklm,
+                        &adapter_path,
+                        param,
+                        &RegValueData::Sz("0".into()),
+                    ) {
+                        backups.push(entry);
+                    }
+                }
+            }
+
+            // Wi-Fi MIMO Power Save Mode: set to "3" (No SMPS) ONLY if Ndi\params\MimoPowerSaveMode\enum contains "3".
+            if adapter_key
+                .open_subkey("Ndi\\params\\MimoPowerSaveMode")
+                .is_ok()
+            {
+                if let Ok(enum_key) =
+                    adapter_key.open_subkey("Ndi\\params\\MimoPowerSaveMode\\enum")
+                {
+                    if enum_key.get_raw_value("3").is_ok() {
+                        if let Ok(entry) = apply_registry_value(
+                            RegHive::Hklm,
+                            &adapter_path,
+                            "MimoPowerSaveMode",
+                            &RegValueData::Sz("3".into()),
+                        ) {
+                            backups.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(backups)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let adapter = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}\\0001";
+        Ok(vec![
+            BackupEntry::Registry(RegistryBackup {
+                hive: RegHive::Hklm,
+                subkey: adapter.into(),
+                value_name: "*EEE".into(),
                 existed: true,
-                original: Some(RegValueData::Sz("256".into())),
+                original: Some(RegValueData::Sz("1".into())),
+            }),
+            BackupEntry::Registry(RegistryBackup {
+                hive: RegHive::Hklm,
+                subkey: adapter.into(),
+                value_name: "uAPSDSupport".into(),
+                existed: true,
+                original: Some(RegValueData::Sz("1".into())),
+            }),
+            BackupEntry::Registry(RegistryBackup {
+                hive: RegHive::Hklm,
+                subkey: adapter.into(),
+                value_name: "MimoPowerSaveMode".into(),
+                existed: true,
+                original: Some(RegValueData::Sz("0".into())),
+            }),
+        ])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetshTcpGlobalState {
+    pub autotuninglevel: String,
+    pub rss: String,
+    pub rsc: String,
+}
+
+impl Default for NetshTcpGlobalState {
+    fn default() -> Self {
+        Self {
+            autotuninglevel: "normal".into(),
+            rss: "enabled".into(),
+            rsc: "enabled".into(),
+        }
+    }
+}
+
+pub fn is_valid_netsh_tcp_setting(target: &str, value: &str) -> bool {
+    match target {
+        "autotuninglevel" => matches!(
+            value,
+            "disabled" | "highlyrestricted" | "restricted" | "normal" | "experimental"
+        ),
+        "rss" | "rsc" => matches!(value, "enabled" | "disabled"),
+        _ => false,
+    }
+}
+
+fn normalize_netsh_bool(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "enabled" | "activat" | "activată" | "activata" | "on" => Some("enabled"),
+        "disabled" | "dezactivat" | "dezactivată" | "dezactivata" | "off" => Some("disabled"),
+        _ => None,
+    }
+}
+
+fn normalize_netsh_autotuning(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "disabled" | "dezactivat" | "dezactivată" | "dezactivata" => Some("disabled"),
+        "highlyrestricted" => Some("highlyrestricted"),
+        "restricted" | "restricționat" | "restrictionat" => Some("restricted"),
+        "normal" => Some("normal"),
+        "experimental" => Some("experimental"),
+        _ => None,
+    }
+}
+
+/// Parses `netsh int tcp show global` output into safe canonical tokens for `CommandBackup`.
+pub fn parse_netsh_tcp_global(output: &str) -> NetshTcpGlobalState {
+    let mut state = NetshTcpGlobalState::default();
+    for line in output.lines() {
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let key = lhs.trim().to_lowercase();
+        let val = rhs.trim();
+        if key.contains("auto-tuning") || key.contains("reglare automat") {
+            if let Some(norm) = normalize_netsh_autotuning(val) {
+                state.autotuninglevel = norm.into();
+            }
+        } else if key.contains("receive-side scaling") || key.contains("scalare") {
+            if let Some(norm) = normalize_netsh_bool(val) {
+                state.rss = norm.into();
+            }
+        } else if key.contains("receive segment coalescing") || key.contains("coalescen") {
+            if let Some(norm) = normalize_netsh_bool(val) {
+                state.rsc = norm.into();
+            }
+        }
+    }
+    state
+}
+
+/// Captures `netsh int tcp show global` state into `CommandBackup` and enforces
+/// `autotuninglevel=normal`, `rss=enabled`, `rsc=disabled` (leaving ECN untouched for PPPoE safety).
+pub fn apply_tcp_stack_autotuning() -> Result<Vec<BackupEntry>, TweakOpError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let query = Command::new("netsh.exe")
+            .args(["int", "tcp", "show", "global"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| TweakOpError::Failed(e.to_string()))?;
+
+        let raw = String::from_utf8_lossy(&query.stdout);
+        let orig = parse_netsh_tcp_global(&raw);
+
+        let mut backups = Vec::new();
+        for (target, desired, original) in [
+            ("autotuninglevel", "normal", orig.autotuninglevel),
+            ("rss", "enabled", orig.rss),
+            ("rsc", "disabled", orig.rsc),
+        ] {
+            let arg = format!("{}={}", target, desired);
+            let status = Command::new("netsh.exe")
+                .args(["int", "tcp", "set", "global", &arg])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| TweakOpError::Failed(e.to_string()))?;
+
+            if status.success() {
+                backups.push(BackupEntry::Command(CommandBackup {
+                    kind: "netsh_tcp_global".into(),
+                    target: target.into(),
+                    original_value: original,
+                }));
+            }
+        }
+
+        if backups.is_empty() {
+            return Err(TweakOpError::AccessDenied);
+        }
+
+        Ok(backups)
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(vec![
+            BackupEntry::Command(CommandBackup {
+                kind: "netsh_tcp_global".into(),
+                target: "autotuninglevel".into(),
+                original_value: "normal".into(),
+            }),
+            BackupEntry::Command(CommandBackup {
+                kind: "netsh_tcp_global".into(),
+                target: "rss".into(),
+                original_value: "enabled".into(),
+            }),
+            BackupEntry::Command(CommandBackup {
+                kind: "netsh_tcp_global".into(),
+                target: "rsc".into(),
+                original_value: "enabled".into(),
             }),
         ])
     }
@@ -925,6 +1272,94 @@ fn to_winreg_value(val: &RegValueData) -> winreg::RegValue {
                 bytes,
                 vtype: REG_MULTI_SZ,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_nic_receive_buffers_caps_at_1024_and_preserves_smaller_max() {
+        assert_eq!(cap_nic_receive_buffers(4096), 1024);
+        assert_eq!(cap_nic_receive_buffers(2048), 1024);
+        assert_eq!(cap_nic_receive_buffers(1024), 1024);
+        assert_eq!(cap_nic_receive_buffers(512), 512);
+        assert_eq!(cap_nic_receive_buffers(256), 256);
+    }
+
+    #[test]
+    fn has_active_ipv4_filters_inactive_and_zero_interfaces() {
+        assert!(!has_active_ipv4(None, &[]));
+        assert!(!has_active_ipv4(Some(""), &[]));
+        assert!(!has_active_ipv4(Some("0.0.0.0"), &["0.0.0.0".into()]));
+        assert!(has_active_ipv4(Some("192.168.1.42"), &[]));
+        assert!(has_active_ipv4(
+            Some("0.0.0.0"),
+            &["0.0.0.0".into(), "10.0.0.5".into()]
+        ));
+    }
+
+    #[test]
+    fn parse_netsh_tcp_global_parses_english_and_localized_output() {
+        let english = "\
+Querying active state...\n\
+\n\
+TCP Global Parameters\n\
+----------------------------------------------\n\
+Receive-Side Scaling State          : disabled\n\
+Receive Window Auto-Tuning Level    : restricted\n\
+ECN Capability                      : disabled\n\
+Receive Segment Coalescing State    : enabled\n";
+
+        let parsed = parse_netsh_tcp_global(english);
+        assert_eq!(parsed.rss, "disabled");
+        assert_eq!(parsed.autotuninglevel, "restricted");
+        assert_eq!(parsed.rsc, "enabled");
+
+        let romanian = "\
+Stare scalare la primire            : activat\n\
+Nivel reglare automată fereastră    : dezactivat\n\
+Stare coalescență segmente primire  : activat\n";
+
+        let parsed_ro = parse_netsh_tcp_global(romanian);
+        assert_eq!(parsed_ro.rss, "enabled");
+        assert_eq!(parsed_ro.autotuninglevel, "disabled");
+        assert_eq!(parsed_ro.rsc, "enabled");
+
+        let fallback = parse_netsh_tcp_global("");
+        assert_eq!(fallback, NetshTcpGlobalState::default());
+    }
+
+    #[test]
+    fn netsh_tcp_setting_validator_whitelists_safe_values_only() {
+        assert!(is_valid_netsh_tcp_setting("autotuninglevel", "normal"));
+        assert!(is_valid_netsh_tcp_setting("autotuninglevel", "disabled"));
+        assert!(is_valid_netsh_tcp_setting("rss", "enabled"));
+        assert!(is_valid_netsh_tcp_setting("rsc", "disabled"));
+        assert!(!is_valid_netsh_tcp_setting("ecncapability", "enabled"));
+        assert!(!is_valid_netsh_tcp_setting("rsc", "disabled & calc"));
+    }
+
+    #[test]
+    fn wifi_nic_power_params_cover_ethernet_eee_and_wifi_psm() {
+        for param in [
+            "*EEE",
+            "EEE",
+            "AdvancedEEE",
+            "EnableGreenEthernet",
+            "GreenEthernet",
+            "GigaLite",
+            "ULPMode",
+            "PowerSavingMode",
+            "uAPSDSupport",
+        ] {
+            assert!(
+                NIC_POWER_DISABLE_PARAMS.contains(&param),
+                "Missing {}",
+                param
+            );
         }
     }
 }

@@ -400,7 +400,7 @@ pub fn build_modernfix_properties() -> String {
         .to_string()
 }
 
-/// Builds `config/crppackoptimizer.json` tuned to host RAM and logical core count.
+/// Builds `config/crppackoptimizer.json` tuned to host RAM, tier, and logical core count.
 pub fn build_crppackoptimizer_json(
     tier: PresetTier,
     total_ram_mb: u64,
@@ -412,6 +412,12 @@ pub fn build_crppackoptimizer_json(
         128
     };
     let startup_worker_threads = if logical_cores <= 4 { 1 } else { 0 };
+    let world_resolution_scale = if tier == PresetTier::UltraLow {
+        "auto"
+    } else {
+        "1.0"
+    };
+    let hud_frame_cache_enabled = tier == PresetTier::UltraLow;
 
     let json = serde_json::json!({
         "configVersion": 15,
@@ -436,7 +442,12 @@ pub fn build_crppackoptimizer_json(
         "startupThreadPriority": 4,
         "startupAsyncDataParsingEnabled": true,
         "startupAsyncFontAtlasEnabled": true,
-        "startupAsyncClassScanEnabled": false
+        "startupAsyncClassScanEnabled": false,
+        "worldResolutionScale": world_resolution_scale,
+        "worldResolutionTargetFps": 30,
+        "hudFrameCacheEnabled": hud_frame_cache_enabled,
+        "hudFrameCacheInterval": 4,
+        "renderPearlGl4OptimizationsEnabled": true
     });
 
     serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".into())
@@ -843,12 +854,27 @@ mod tests {
         assert_eq!(crp_ultra["optimizationMemoryMiB"], 64);
         assert_eq!(crp_ultra["startupWorkerThreads"], 1);
         assert_eq!(crp_ultra["startupAsyncClassScanEnabled"], false);
+        assert_eq!(crp_ultra["worldResolutionScale"], "auto");
+        assert_eq!(crp_ultra["worldResolutionTargetFps"], 30);
+        assert_eq!(crp_ultra["hudFrameCacheEnabled"], true);
+        assert_eq!(crp_ultra["hudFrameCacheInterval"], 4);
+        assert_eq!(crp_ultra["renderPearlGl4OptimizationsEnabled"], true);
+
+        let crp_low: Value =
+            serde_json::from_str(&build_crppackoptimizer_json(PresetTier::LowEnd, 8192, 4))
+                .unwrap();
+        assert_eq!(crp_low["worldResolutionScale"], "1.0");
+        assert_eq!(crp_low["hudFrameCacheEnabled"], false);
+        assert_eq!(crp_low["renderPearlGl4OptimizationsEnabled"], true);
 
         let crp_high: Value =
             serde_json::from_str(&build_crppackoptimizer_json(PresetTier::Balanced, 16384, 8))
                 .unwrap();
         assert_eq!(crp_high["optimizationMemoryMiB"], 128);
         assert_eq!(crp_high["startupWorkerThreads"], 0);
+        assert_eq!(crp_high["worldResolutionScale"], "1.0");
+        assert_eq!(crp_high["hudFrameCacheEnabled"], false);
+        assert_eq!(crp_high["renderPearlGl4OptimizationsEnabled"], true);
 
         let dfps: Value = serde_json::from_str(&build_dynamic_fps_json()).unwrap();
         assert_eq!(dfps["download_natives"], false);
