@@ -2,13 +2,15 @@ pub mod catalog;
 pub mod ops;
 
 use crate::backup::{BackupEntry, BackupState, RegHive, RegValueData};
-use crate::minecraft::java::find_installed_temurin_25;
+use crate::minecraft::java::{
+    discover_all_java_executables, discover_java_runtime_dirs, find_installed_temurin_25,
+};
 use crate::minecraft::launchers::EnvRoots;
 use crate::paths::AppPaths;
 use crate::system::SystemInfo;
 use catalog::{all_tweaks, compute_recommended_pagefile_mb, TweakDef};
 use ops::{
-    apply_defender_minecraft_exclusions, apply_msi_mode_on_gpu_and_nic,
+    apply_defender_minecraft_exclusions_multi, apply_msi_mode_on_gpu_and_nic,
     apply_nic_interrupt_steering_off, apply_nic_max_buffers, apply_ntfs_disable_last_access,
     apply_registry_value, apply_tcp_nodelay_ack, apply_tcp_stack_autotuning,
     apply_wifi_nic_power_latency, c_drive_free_gb, disable_scheduled_task, restore_entry,
@@ -436,12 +438,24 @@ fn execute_tweak_ops(tweak_id: &str, sys: &SystemInfo) -> Result<Vec<BackupEntry
             let mc_dir = roots.appdata.join(".minecraft");
             let paths = AppPaths::resolve();
             let temurin_dir = paths.temurin_25_dir();
-            let javaw = find_installed_temurin_25(&paths)
+            let primary_javaw = find_installed_temurin_25(&paths)
                 .unwrap_or_else(|| temurin_dir.join("bin").join("javaw.exe"));
-            entries.extend(apply_defender_minecraft_exclusions(
-                &mc_dir,
-                &temurin_dir,
-                &javaw,
+
+            let mut exclusion_dirs = vec![mc_dir, temurin_dir];
+            let modrinth_profiles = roots.appdata.join("ModrinthApp").join("profiles");
+            if modrinth_profiles.exists() {
+                exclusion_dirs.push(modrinth_profiles);
+            }
+            let modrinth_java = roots.appdata.join("ModrinthApp").join("meta").join("java_versions");
+            if modrinth_java.exists() {
+                exclusion_dirs.push(modrinth_java);
+            }
+            exclusion_dirs.extend(discover_java_runtime_dirs(&paths, &roots));
+
+            let exclusion_procs = discover_all_java_executables(Some(&primary_javaw), &paths, &roots);
+            entries.extend(apply_defender_minecraft_exclusions_multi(
+                &exclusion_dirs,
+                &exclusion_procs,
             )?);
         }
 

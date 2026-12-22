@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::backup::{BackupState, RegHive, RegValueData};
 use crate::minecraft::instances::register_crpoptimizer_instance;
-use crate::minecraft::launchers::LauncherKind;
+use crate::minecraft::launchers::{EnvRoots, LauncherKind};
 use crate::paths::AppPaths;
 use crate::security::{
     build_strict_client, is_allowed_https_url, verify_sha256_bytes, DOWNLOAD_ALLOWED_HOSTS,
@@ -364,6 +364,123 @@ fn extract_zip_safely(zip_bytes: &[u8], dest: &Path) -> Result<(), JavaError> {
     Ok(())
 }
 
+/// Recursively collects `javaw.exe` and `java.exe` files up to `max_depth` below `root`.
+fn collect_java_exes_recursive(root: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if max_depth == 0 || !root.exists() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_java_exes_recursive(&path, max_depth - 1, out);
+        } else if meta.is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if lower == "javaw.exe" || lower == "java.exe" {
+                    out.push(path);
+                }
+            }
+        }
+    }
+}
+
+/// Returns launcher and runtime Java root directories to register for dGPU routing
+/// and Windows Defender exclusions (Modrinth bundled Java, Adoptium/Temurin, Official Launcher).
+pub fn discover_java_runtime_dirs(paths: &AppPaths, roots: &EnvRoots) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let temurin_dir = paths.temurin_25_dir();
+    if temurin_dir.exists() {
+        dirs.push(temurin_dir);
+    }
+
+    let modrinth_java = roots.appdata.join("ModrinthApp").join("meta").join("java_versions");
+    if modrinth_java.exists() {
+        dirs.push(modrinth_java);
+    }
+
+    let official_uwp = roots
+        .localappdata
+        .join("Packages")
+        .join("Microsoft.4297127D64EC6_8wekyb3d8bbwe")
+        .join("LocalCache")
+        .join("Local")
+        .join("runtime");
+    if official_uwp.exists() {
+        dirs.push(official_uwp);
+    }
+
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = std::env::var_os(env_key).map(PathBuf::from) {
+            let adoptium = pf.join("Eclipse Adoptium");
+            if adoptium.exists() {
+                dirs.push(adoptium);
+            }
+            let mc_runtime = pf.join("Minecraft Launcher").join("runtime");
+            if mc_runtime.exists() {
+                dirs.push(mc_runtime);
+            }
+        }
+    }
+
+    dirs
+}
+
+/// Discovers all relevant `javaw.exe` and `java.exe` binaries across CRP Temurin 25,
+/// Modrinth bundled Java (`%AppData%\ModrinthApp\meta\java_versions`), Official Launcher
+/// runtimes, and system Adoptium/Temurin installs, deduplicated case-insensitively.
+pub fn discover_all_java_executables(
+    primary_javaw: Option<&Path>,
+    paths: &AppPaths,
+    roots: &EnvRoots,
+) -> Vec<PathBuf> {
+    let mut raw: Vec<PathBuf> = Vec::new();
+
+    if let Some(primary) = primary_javaw {
+        if !primary.as_os_str().is_empty() {
+            raw.push(primary.to_path_buf());
+            if let Some(parent) = primary.parent() {
+                let sibling_java = parent.join("java.exe");
+                if sibling_java.exists() {
+                    raw.push(sibling_java);
+                }
+            }
+        }
+    }
+
+    if let Some(temurin_javaw) = find_installed_temurin_25(paths) {
+        if let Some(parent) = temurin_javaw.parent() {
+            let sibling_java = parent.join("java.exe");
+            if sibling_java.exists() {
+                raw.push(sibling_java);
+            }
+        }
+        raw.push(temurin_javaw);
+    }
+
+    for dir in discover_java_runtime_dirs(paths, roots) {
+        collect_java_exes_recursive(&dir, 5, &mut raw);
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    for path in raw {
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            unique.push(path);
+        }
+    }
+    unique
+}
+
 /// Registers High-Performance GPU acceleration (`GpuPreference=2;`) and disables
 /// fullscreen DWM optimizations (`DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE`) for the given
 /// `javaw.exe` with full backup support.
@@ -371,27 +488,58 @@ pub fn enable_high_perf_gpu_for_java(
     javaw_path: &Path,
     backup_state: &mut BackupState,
 ) -> Result<String, JavaError> {
-    let key_name = javaw_path.to_string_lossy().to_string();
-    let gpu_entry = apply_registry_value(
-        RegHive::Hkcu,
-        "Software\\Microsoft\\DirectX\\UserGpuPreferences",
-        &key_name,
-        &RegValueData::Sz("GpuPreference=2;".into()),
-    )
-    .map_err(|e| JavaError::Io(e.to_string()))?;
+    let paths = AppPaths::resolve();
+    let roots = EnvRoots::from_env();
+    enable_high_perf_gpu_for_all_javas(Some(javaw_path), &paths, &roots, backup_state)
+}
 
-    let compat_entry = apply_registry_value(
-        RegHive::Hkcu,
-        "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers",
-        &key_name,
-        &RegValueData::Sz("DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE".into()),
-    )
-    .map_err(|e| JavaError::Io(e.to_string()))?;
+/// Registers High-Performance GPU acceleration (`GpuPreference=2;`) for the primary Java
+/// runtime plus Modrinth bundled Java executables, Official Launcher runtimes, and system
+/// Adoptium/Temurin Java binaries.
+pub fn enable_high_perf_gpu_for_all_javas(
+    primary_javaw: Option<&Path>,
+    paths: &AppPaths,
+    roots: &EnvRoots,
+    backup_state: &mut BackupState,
+) -> Result<String, JavaError> {
+    let targets = discover_all_java_executables(primary_javaw, paths, roots);
+    if targets.is_empty() {
+        return Err(JavaError::NotFound);
+    }
 
-    backup_state.record_tweak_if_absent("mc_java_high_perf_gpu", vec![gpu_entry, compat_entry]);
+    let mut entries = Vec::new();
+    for exe in &targets {
+        let key_name = exe.to_string_lossy().to_string();
+        let gpu_entry = apply_registry_value(
+            RegHive::Hkcu,
+            "Software\\Microsoft\\DirectX\\UserGpuPreferences",
+            &key_name,
+            &RegValueData::Sz("GpuPreference=2;".into()),
+        )
+        .map_err(|e| JavaError::Io(e.to_string()))?;
+        entries.push(gpu_entry);
+
+        let is_javaw = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("javaw.exe"))
+            .unwrap_or(false);
+        if is_javaw {
+            let compat_entry = apply_registry_value(
+                RegHive::Hkcu,
+                "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers",
+                &key_name,
+                &RegValueData::Sz("DISABLEDXMAXIMIZEDWINDOWEDMODE HIGHDPIAWARE".into()),
+            )
+            .map_err(|e| JavaError::Io(e.to_string()))?;
+            entries.push(compat_entry);
+        }
+    }
+
+    backup_state.record_tweak_if_absent("mc_java_high_perf_gpu", entries);
     Ok(format!(
-        "Accelerare GPU High-Performance și bypass fullscreen DWM activate pentru {}",
-        key_name
+        "Accelerare GPU High-Performance (GpuPreference=2) activata pentru {} executabile Java (Temurin, Modrinth, Official).",
+        targets.len()
     ))
 }
 
@@ -532,5 +680,51 @@ mod tests {
         let restored: Value =
             serde_json::from_str(&fs::read_to_string(&profiles).unwrap()).unwrap();
         assert!(restored["profiles"]["crpoptimizer"].is_null());
+    }
+
+    #[test]
+    fn discovers_modrinth_and_adoptium_java_executables() {
+        let dir = tempdir().unwrap();
+        let appdata = dir.path().join("Roaming");
+        let localappdata = dir.path().join("Local");
+        let userprofile = dir.path().join("User");
+
+        let paths = AppPaths::from_root(localappdata.join("CRP-Optimizer"));
+        let adoptium_bin = paths.temurin_25_dir().join("jdk-25/bin");
+        fs::create_dir_all(&adoptium_bin).unwrap();
+        let adoptium_javaw = adoptium_bin.join("javaw.exe");
+        let adoptium_java = adoptium_bin.join("java.exe");
+        fs::write(&adoptium_javaw, b"mz").unwrap();
+        fs::write(&adoptium_java, b"mz").unwrap();
+
+        let modrinth_bin = appdata.join("ModrinthApp/meta/java_versions/zulu25/bin");
+        fs::create_dir_all(&modrinth_bin).unwrap();
+        let modrinth_javaw = modrinth_bin.join("javaw.exe");
+        let modrinth_java = modrinth_bin.join("java.exe");
+        fs::write(&modrinth_javaw, b"mz").unwrap();
+        fs::write(&modrinth_java, b"mz").unwrap();
+
+        let official_bin = localappdata
+            .join("Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime/java-runtime-delta/bin");
+        fs::create_dir_all(&official_bin).unwrap();
+        let official_javaw = official_bin.join("javaw.exe");
+        fs::write(&official_javaw, b"mz").unwrap();
+
+        let roots = EnvRoots {
+            appdata,
+            localappdata,
+            userprofile,
+        };
+
+        let found = discover_all_java_executables(Some(&adoptium_javaw), &paths, &roots);
+        assert!(found.contains(&adoptium_javaw));
+        assert!(found.contains(&adoptium_java));
+        assert!(found.contains(&modrinth_javaw));
+        assert!(found.contains(&modrinth_java));
+        assert!(found.contains(&official_javaw));
+
+        let dirs = discover_java_runtime_dirs(&paths, &roots);
+        assert!(dirs.iter().any(|d| d.ends_with("ModrinthApp/meta/java_versions")));
+        assert!(dirs.iter().any(|d| d.ends_with("temurin-25")));
     }
 }

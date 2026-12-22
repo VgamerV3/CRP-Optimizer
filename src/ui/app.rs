@@ -342,7 +342,7 @@ impl OptimizerApp {
             .unwrap_or_else(|| compute_recommended_ram_mb(sys_info.total_ram_mb));
         let gc_mode = prefs
             .gc_mode
-            .unwrap_or_else(|| recommended_gc_for_ram(sys_info.total_ram_mb));
+            .unwrap_or_else(|| recommended_gc_for_system(sys_info.total_ram_mb, sys_info.is_laptop));
         let preset_tier = prefs
             .preset_tier
             .unwrap_or_else(|| recommended_preset_for_system(&sys_info));
@@ -4702,8 +4702,10 @@ fn render_home_step_box(
         });
 }
 
-fn recommended_gc_for_ram(total_ram_mb: u64) -> GcMode {
-    if total_ram_mb >= 16_384 {
+fn recommended_gc_for_system(total_ram_mb: u64, is_laptop: bool) -> GcMode {
+    if is_laptop && total_ram_mb <= 24_576 {
+        GcMode::G1Gc
+    } else if total_ram_mb >= 16_384 {
         GcMode::GenerationalZgc
     } else {
         GcMode::G1Gc
@@ -4886,3 +4888,17 @@ fn bring_app_window_to_foreground_os() {
 
 #[cfg(not(windows))]
 fn bring_app_window_to_foreground_os() {}
+
+#[cfg(test)]
+mod gc_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_g1gc_on_laptops_up_to_24gb() {
+        assert_eq!(recommended_gc_for_system(16_384, true), GcMode::G1Gc);
+        assert_eq!(recommended_gc_for_system(24_576, true), GcMode::G1Gc);
+        assert_eq!(recommended_gc_for_system(32_768, true), GcMode::GenerationalZgc);
+        assert_eq!(recommended_gc_for_system(16_384, false), GcMode::GenerationalZgc);
+        assert_eq!(recommended_gc_for_system(8_192, false), GcMode::G1Gc);
+    }
+}

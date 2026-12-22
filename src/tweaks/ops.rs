@@ -990,23 +990,51 @@ pub fn is_safe_defender_target(input: &str) -> bool {
 }
 
 /// Adds reversible Windows Defender exclusions for `.minecraft`, Temurin 25 directory,
-/// and exact `javaw.exe` path, and caps `ScanAvgCPULoadFactor` to 20.
+/// Modrinth bundled Java directories, Official Launcher runtime directories, and exact
+/// `javaw.exe` / `java.exe` paths, and caps `ScanAvgCPULoadFactor` to 20.
 pub fn apply_defender_minecraft_exclusions(
     mc_dir: &std::path::Path,
     temurin_dir: &std::path::Path,
     javaw_path: &std::path::Path,
 ) -> Result<Vec<BackupEntry>, TweakOpError> {
-    let mc_str = mc_dir.to_string_lossy().to_string();
-    let temurin_str = temurin_dir.to_string_lossy().to_string();
-    let javaw_str = javaw_path.to_string_lossy().to_string();
+    apply_defender_minecraft_exclusions_multi(
+        &[mc_dir.to_path_buf(), temurin_dir.to_path_buf()],
+        &[javaw_path.to_path_buf()],
+    )
+}
 
-    if !is_safe_defender_target(&mc_str)
-        || !is_safe_defender_target(&temurin_str)
-        || !is_safe_defender_target(&javaw_str)
-    {
-        return Err(TweakOpError::Failed(
-            "Cale invalida pentru excluderea Windows Defender.".into(),
-        ));
+/// Multi-path variant adding reversible Windows Defender exclusions for all provided
+/// runtime/game folders and Java executables (Temurin/Adoptium, Modrinth, Official).
+pub fn apply_defender_minecraft_exclusions_multi(
+    exclusion_dirs: &[std::path::PathBuf],
+    exclusion_procs: &[std::path::PathBuf],
+) -> Result<Vec<BackupEntry>, TweakOpError> {
+    let mut dirs_str: Vec<String> = Vec::new();
+    let mut seen_dirs = std::collections::HashSet::new();
+    for p in exclusion_dirs {
+        let s = p.to_string_lossy().to_string();
+        if !is_safe_defender_target(&s) {
+            return Err(TweakOpError::Failed(
+                "Cale invalida pentru excluderea Windows Defender.".into(),
+            ));
+        }
+        if seen_dirs.insert(s.to_ascii_lowercase()) {
+            dirs_str.push(s);
+        }
+    }
+
+    let mut procs_str: Vec<String> = Vec::new();
+    let mut seen_procs = std::collections::HashSet::new();
+    for p in exclusion_procs {
+        let s = p.to_string_lossy().to_string();
+        if !is_safe_defender_target(&s) {
+            return Err(TweakOpError::Failed(
+                "Proces invalid pentru excluderea Windows Defender.".into(),
+            ));
+        }
+        if seen_procs.insert(s.to_ascii_lowercase()) {
+            procs_str.push(s);
+        }
     }
 
     #[cfg(windows)]
@@ -1017,7 +1045,7 @@ pub fn apply_defender_minecraft_exclusions(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut backups = Vec::new();
 
-        for path_str in [&mc_str, &temurin_str] {
+        for path_str in &dirs_str {
             let out = Command::new("powershell.exe")
                 .env("CRP_MP_TARGET", path_str)
                 .args([
@@ -1040,25 +1068,27 @@ pub fn apply_defender_minecraft_exclusions(
             }
         }
 
-        if let Ok(out) = Command::new("powershell.exe")
-            .env("CRP_MP_TARGET", &javaw_str)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                "Add-MpPreference -ExclusionProcess $env:CRP_MP_TARGET",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if out.status.success() {
-                backups.push(BackupEntry::Command(CommandBackup {
-                    kind: "defender_exclusion_process".into(),
-                    target: javaw_str,
-                    original_value: "removed".into(),
-                }));
+        for proc_str in &procs_str {
+            if let Ok(out) = Command::new("powershell.exe")
+                .env("CRP_MP_TARGET", proc_str)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "Add-MpPreference -ExclusionProcess $env:CRP_MP_TARGET",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    backups.push(BackupEntry::Command(CommandBackup {
+                        kind: "defender_exclusion_process".into(),
+                        target: proc_str.clone(),
+                        original_value: "removed".into(),
+                    }));
+                }
             }
         }
 
@@ -1106,28 +1136,27 @@ pub fn apply_defender_minecraft_exclusions(
 
     #[cfg(not(windows))]
     {
-        Ok(vec![
-            BackupEntry::Command(CommandBackup {
+        let mut backups = Vec::new();
+        for d in dirs_str {
+            backups.push(BackupEntry::Command(CommandBackup {
                 kind: "defender_exclusion_path".into(),
-                target: mc_str,
+                target: d,
                 original_value: "removed".into(),
-            }),
-            BackupEntry::Command(CommandBackup {
-                kind: "defender_exclusion_path".into(),
-                target: temurin_str,
-                original_value: "removed".into(),
-            }),
-            BackupEntry::Command(CommandBackup {
+            }));
+        }
+        for p in procs_str {
+            backups.push(BackupEntry::Command(CommandBackup {
                 kind: "defender_exclusion_process".into(),
-                target: javaw_str,
+                target: p,
                 original_value: "removed".into(),
-            }),
-            BackupEntry::Command(CommandBackup {
-                kind: "defender_scan_cpu_load".into(),
-                target: "ScanAvgCPULoadFactor".into(),
-                original_value: "50".into(),
-            }),
-        ])
+            }));
+        }
+        backups.push(BackupEntry::Command(CommandBackup {
+            kind: "defender_scan_cpu_load".into(),
+            target: "ScanAvgCPULoadFactor".into(),
+            original_value: "50".into(),
+        }));
+        Ok(backups)
     }
 }
 

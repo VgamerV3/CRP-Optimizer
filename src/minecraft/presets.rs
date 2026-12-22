@@ -132,13 +132,55 @@ pub fn is_ultra_weak_igpu(sys: &SystemInfo) -> bool {
     false
 }
 
+/// Detects 4 GB class mobile/entry discrete GPUs (such as GTX 1650 / 1650 Ti / RTX 2050 /
+/// RTX 3050 4 GB) that perform best on Balanced (TIER_MEDIUM / "mediu") instead of HighEnd.
+pub fn is_4gb_mobile_dgpu(sys: &SystemInfo) -> bool {
+    let primary = sys.gpus.first();
+    let gpu_name = primary
+        .map(|g| g.name.as_str())
+        .unwrap_or(&sys.gpu_model)
+        .trim()
+        .to_ascii_lowercase();
+    let vram_mb = primary.map(|g| g.vram_mb).unwrap_or(sys.gpu_vram_mb);
+    let is_discrete = primary
+        .map(|g| !g.is_integrated && g.vendor != GpuVendor::Unknown)
+        .unwrap_or(sys.gpu_vendor != GpuVendor::Unknown && !is_ultra_weak_igpu(sys));
+
+    if !is_discrete {
+        return false;
+    }
+
+    const MARKERS_4GB: &[&str] = &[
+        "gtx 1650",
+        "gtx 1050",
+        "gtx 1630",
+        "rtx 2050",
+        "mx1",
+        "mx2",
+        "mx3",
+        "mx4",
+        "mx5",
+        "rx 5500m",
+        "rx 5300m",
+        "rx 550",
+        "rx 560",
+    ];
+    if MARKERS_4GB.iter().any(|m| gpu_name.contains(m)) {
+        return true;
+    }
+    if gpu_name.contains("rtx 3050") && (sys.is_laptop || (vram_mb > 0 && vram_mb <= 4_608)) {
+        return true;
+    }
+    vram_mb > 0 && vram_mb <= 4_608
+}
+
 /// Automatically selects the best graphics preset tier for the detected hardware.
 pub fn recommended_preset_for_system(sys: &SystemInfo) -> PresetTier {
     if sys.total_ram_mb <= 4_608 || is_ultra_weak_igpu(sys) {
         PresetTier::UltraLow
     } else if sys.total_ram_mb <= 8_192 {
         PresetTier::LowEnd
-    } else if sys.total_ram_mb <= 16_384 {
+    } else if sys.total_ram_mb <= 16_384 || is_4gb_mobile_dgpu(sys) {
         PresetTier::Balanced
     } else {
         PresetTier::HighEnd
@@ -209,6 +251,7 @@ pub fn merge_options_txt_with_resolution(
         tier.entity_distance_scaling().to_string(),
     );
     updates.insert("graphicsMode", "0".into());
+    updates.insert("improvedTransparency", "false".into());
     updates.insert("enableVsync", "false".into());
     updates.insert("prioritizeChunkUpdates", "2".into());
 
@@ -1054,6 +1097,26 @@ mod tests {
 
         let mid = mock_sys_for_preset(16384, "Intel Core i5-12450HX", "NVIDIA GeForce RTX 3050", Some("25A2"), false);
         assert_eq!(recommended_preset_for_system(&mid), PresetTier::Balanced);
+
+        // GTX 1650 + Ryzen 5 5600H laptop with 32 GB RAM must still cap at Balanced (TIER_MEDIUM / mediu).
+        let mut gtx1650_laptop = mock_sys_for_preset(32768, "AMD Ryzen 5 5600H", "NVIDIA GeForce GTX 1650", Some("1F99"), false);
+        gtx1650_laptop.is_laptop = true;
+        gtx1650_laptop.gpu_vram_mb = 4096;
+        gtx1650_laptop.gpus[0].vram_mb = 4096;
+        assert!(is_4gb_mobile_dgpu(&gtx1650_laptop));
+        assert_eq!(recommended_preset_for_system(&gtx1650_laptop), PresetTier::Balanced);
+        assert_eq!(PresetTier::Balanced.entity_distance_scaling(), "1.0");
+        assert!(build_moreculling_toml(PresetTier::Balanced).contains("leavesCullingMode = \"CHECK\""));
+        let balanced_opts = merge_options_txt("lang:ro_ro\n", PresetTier::Balanced);
+        assert!(balanced_opts.contains("improvedTransparency:false\n"));
+        assert!(balanced_opts.contains("entityDistanceScaling:1.0\n"));
+
+        // RTX 4070 desktop with 32 GB RAM stays on HighEnd.
+        let mut high_desktop = mock_sys_for_preset(32768, "AMD Ryzen 7 7800X3D", "NVIDIA GeForce RTX 4070", Some("2786"), false);
+        high_desktop.gpu_vram_mb = 12288;
+        high_desktop.gpus[0].vram_mb = 12288;
+        assert!(!is_4gb_mobile_dgpu(&high_desktop));
+        assert_eq!(recommended_preset_for_system(&high_desktop), PresetTier::HighEnd);
     }
 
     #[test]
