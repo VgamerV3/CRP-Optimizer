@@ -95,12 +95,12 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
         CuratedMod {
             slug: "crppackoptimizer".into(),
             display_name: "CRP Pack Optimizer".into(),
-            version_label: "1.4.8".into(),
+            version_label: "1.4.9".into(),
             description_ro: "Mod oficial Cartier RP pentru încărcare rapidă a texturilor, optimizări GL 4.0 și randare adaptivă pe sisteme slabe.".into(),
-            filename: "crppackoptimizer-1.4.8.jar".into(),
-            download_url: "https://github.com/VgamerV3/crppackoptimizer/releases/download/v1.4.8/crppackoptimizer-1.4.8.jar".into(),
-            sha256: "539cb713a2eb3309c73595469de00a4472b4e3bb06c8e91183217c650cc3f3fe".into(),
-            sha512: "211558a3167bebe2966e04ee11b5fc96f6044eff59db48fec4ae6610a19a18e369fd80149421acf8f4d9026d60ad28e520fe37f1657b257cd6d4caf2d5c281b5".into(),
+            filename: "crppackoptimizer-1.4.9.jar".into(),
+            download_url: "https://github.com/VgamerV3/crppackoptimizer/releases/download/v1.4.9/crppackoptimizer-1.4.9.jar".into(),
+            sha256: "55918fcaa99b3300b2e3a1476dd8921e8843514e3fcb4fb21a210da45875508b".into(),
+            sha512: "31248374ee495cf7d7621741779f1ea5cf7ebb0b72f850343e05e7af337e54d5ca1e10bcc6b3c2b9d1d59a0938a9fc701c01a363aa7ebd935e3ebb2796039796".into(),
             optional_low_ram: false,
             enabled: true,
         },
@@ -978,11 +978,11 @@ mod tests {
         assert!(mods.iter().all(|m| m.slug != "placeholder-api"));
         assert!(mods.iter().all(|m| m.slug != "ixeris"));
         let crp = mods.iter().find(|m| m.slug == "crppackoptimizer").unwrap();
-        assert_eq!(crp.version_label, "1.4.8");
-        assert_eq!(crp.filename, "crppackoptimizer-1.4.8.jar");
+        assert_eq!(crp.version_label, "1.4.9");
+        assert_eq!(crp.filename, "crppackoptimizer-1.4.9.jar");
         assert_eq!(
             crp.sha256,
-            "539cb713a2eb3309c73595469de00a4472b4e3bb06c8e91183217c650cc3f3fe"
+            "55918fcaa99b3300b2e3a1476dd8921e8843514e3fcb4fb21a210da45875508b"
         );
         let fb = mods.iter().find(|m| m.slug == "fastboot26").unwrap();
         assert_eq!(fb.version_label, "1.0.4");
