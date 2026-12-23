@@ -562,6 +562,17 @@ pub fn build_crppackoptimizer_json_with_resolution(
     logical_cores: usize,
     world_res: Option<WorldResolutionConfig>,
 ) -> String {
+    build_crppackoptimizer_json_with_options(tier, total_ram_mb, logical_cores, world_res, false)
+}
+
+/// Builds `config/crppackoptimizer.json` with an explicit `streamerMode` boolean.
+pub fn build_crppackoptimizer_json_with_options(
+    tier: PresetTier,
+    total_ram_mb: u64,
+    logical_cores: usize,
+    world_res: Option<WorldResolutionConfig>,
+    streamer_mode: bool,
+) -> String {
     let opt_mem_mib = if tier == PresetTier::UltraLow || total_ram_mb < 8_192 {
         64
     } else {
@@ -612,10 +623,19 @@ pub fn build_crppackoptimizer_json_with_resolution(
         "worldResolutionTargetFps": world_resolution_target_fps,
         "hudFrameCacheEnabled": hud_frame_cache_enabled,
         "hudFrameCacheInterval": 4,
-        "renderPearlGl4OptimizationsEnabled": true
+        "renderPearlGl4OptimizationsEnabled": true,
+        "streamerMode": streamer_mode
     });
 
     serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".into())
+}
+
+fn read_existing_streamer_mode(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|val| val.get("streamerMode").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// Builds `config/crppackoptimizer.json` tuned to host RAM, tier, and logical core count.
@@ -932,11 +952,19 @@ pub fn apply_minecraft_presets_for_system_with_resolution(
         paths,
         backup_state,
     )?;
+    let crp_config_path = config_dir.join("crppackoptimizer.json");
+    let existing_streamer_mode = read_existing_streamer_mode(&crp_config_path);
     write_backed_up_config(
-        &config_dir.join("crppackoptimizer.json"),
+        &crp_config_path,
         "mc_crppackoptimizer_json",
         "mc_crppack",
-        &build_crppackoptimizer_json_with_resolution(tier, total_ram_mb, logical_cores, world_res),
+        &build_crppackoptimizer_json_with_options(
+            tier,
+            total_ram_mb,
+            logical_cores,
+            world_res,
+            existing_streamer_mode,
+        ),
         paths,
         backup_state,
     )?;
@@ -1203,6 +1231,7 @@ mod tests {
         assert_eq!(crp_ultra["hudFrameCacheEnabled"], true);
         assert_eq!(crp_ultra["hudFrameCacheInterval"], 4);
         assert_eq!(crp_ultra["renderPearlGl4OptimizationsEnabled"], true);
+        assert_eq!(crp_ultra["streamerMode"], false);
 
         let crp_low: Value =
             serde_json::from_str(&build_crppackoptimizer_json(PresetTier::LowEnd, 8192, 4))
@@ -1367,6 +1396,52 @@ mod tests {
         let read_manual = read_world_resolution_from_mc_dir(&mc_dir).unwrap();
         assert_eq!(read_manual.mode, WorldResolutionMode::Manual(65));
         assert_eq!(read_manual.target_fps, 30);
+    }
+
+    #[test]
+    fn apply_presets_preserves_existing_streamer_mode_flag() {
+        let dir = tempdir().unwrap();
+        let mc_dir = dir.path().join(".minecraft");
+        let cfg_dir = mc_dir.join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("crppackoptimizer.json"),
+            r#"{"configVersion":15,"streamerMode":true}"#,
+        )
+        .unwrap();
+
+        let paths = AppPaths::from_root(dir.path().join("app"));
+        paths.ensure_dirs().unwrap();
+        let mut state = BackupState::default();
+
+        apply_minecraft_presets_for_system(&mc_dir, PresetTier::Balanced, 16384, 8, &paths, &mut state)
+            .unwrap();
+        let written: Value = serde_json::from_str(
+            &fs::read_to_string(cfg_dir.join("crppackoptimizer.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["streamerMode"], true);
+
+        // Fresh directory without an existing crppackoptimizer.json defaults to false.
+        let fresh_dir = tempdir().unwrap();
+        let fresh_mc = fresh_dir.path().join(".minecraft");
+        let fresh_paths = AppPaths::from_root(fresh_dir.path().join("app"));
+        fresh_paths.ensure_dirs().unwrap();
+        let mut fresh_state = BackupState::default();
+        apply_minecraft_presets_for_system(
+            &fresh_mc,
+            PresetTier::Balanced,
+            16384,
+            8,
+            &fresh_paths,
+            &mut fresh_state,
+        )
+        .unwrap();
+        let fresh_written: Value = serde_json::from_str(
+            &fs::read_to_string(fresh_mc.join("config/crppackoptimizer.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fresh_written["streamerMode"], false);
     }
 
     #[test]
