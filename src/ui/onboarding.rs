@@ -531,7 +531,11 @@ pub fn render_onboarding_presentation(ui: &mut Ui, view: OnboardingView<'_>) -> 
 fn render_step_progress_bar(ui: &mut Ui, current_step: usize) {
     let titles = [
         "1. Siguranță",
-        "2. Windows",
+        if cfg!(target_os = "linux") {
+            "2. Linux"
+        } else {
+            "2. Windows"
+        },
         "3. Minecraft",
         "4. Game Mode",
         "5. Curățare",
@@ -638,6 +642,24 @@ fn render_step_1_welcome(
 fn render_step_2_windows(ui: &mut Ui) {
     badge_pill(ui, "PASUL 2 / 6", BadgeTone::Violet);
     ui.add_space(6.0);
+    if cfg!(target_os = "linux") {
+        ui.label(
+            display_text(
+                "Optimizări Linux user-space (2. Optimizări Linux)",
+                20.0,
+            )
+            .color(INK),
+        );
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "Pe Linux, CRP-Optimizer nu cere privilegii root și nu modifică /etc. Configurează wrapper-ul Feral gamemoderun, PRIME offload NVIDIA/AMD, cache-ul shader/OpenGL și modul XWayland/Wayland, 100% reversibil din state.json.",
+            )
+            .size(13.0)
+            .color(INK_2),
+        );
+        return;
+    }
     ui.label(
         display_text(
             "Punct de Restaurare & Optimizări Windows (2. Optimizări Windows)",

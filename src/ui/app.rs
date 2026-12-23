@@ -70,8 +70,10 @@ use crate::ui::world_preview::{
     PreviewSource,
 };
 use crate::updater::{
-    check_for_updates, download_verify_and_stage_update, launch_windows_installer, UpdateInfo,
+    check_for_updates, download_verify_and_stage_update, UpdateInfo,
 };
+#[cfg(not(target_os = "linux"))]
+use crate::updater::launch_windows_installer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -96,7 +98,13 @@ impl NavTab {
     fn label_ro(&self) -> &'static str {
         match self {
             NavTab::Home => "1. Acasă & Pași",
-            NavTab::WindowsTweaks => "2. Optimizări Windows",
+            NavTab::WindowsTweaks => {
+                if cfg!(target_os = "linux") {
+                    "2. Optimizări Linux"
+                } else {
+                    "2. Optimizări Windows"
+                }
+            }
             NavTab::Minecraft => "3. Minecraft & Moduri",
             NavTab::GameMode => "4. Game Mode",
             NavTab::Cleaner => "5. Curățare Sigură",
@@ -385,11 +393,11 @@ impl OptimizerApp {
             ctx_upd.request_repaint();
         });
 
-        // Non-blocking GPU driver check in background
+        // Non-blocking GPU driver check in background (Windows only; Linux uses distro Mesa/NVIDIA packages)
         let tx_drv = tx.clone();
         let ctx_drv = cc.egui_ctx.clone();
         let gpus_init = sys_info.gpus.clone();
-        let drivers_checking = !gpus_init.is_empty();
+        let drivers_checking = cfg!(windows) && !gpus_init.is_empty();
         if drivers_checking {
             thread::spawn(move || {
                 let reports = check_all_gpu_drivers(&gpus_init);
@@ -1099,17 +1107,80 @@ impl OptimizerApp {
                 BgEvent::UpdateReadyToInstall(res) => {
                     self.busy_label = None;
                     match res {
-                        Ok(staged_installer) => match launch_windows_installer(&staged_installer) {
-                            Ok(()) => {
-                                self.push_status(
-                                    "Actualizarea a fost verificată SHA-256. Installer-ul pornește...",
-                                );
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        Ok(staged_installer) => {
+                            #[cfg(windows)]
+                            {
+                                match launch_windows_installer(&staged_installer) {
+                                    Ok(()) => {
+                                        self.push_status(
+                                            "Actualizarea a fost verificată SHA-256. Installer-ul pornește...",
+                                        );
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                    Err(e) => {
+                                        self.push_status(format!(
+                                            "Eroare la pornirea actualizării: {}",
+                                            e
+                                        ))
+                                    }
+                                }
                             }
-                            Err(e) => {
-                                self.push_status(format!("Eroare la pornirea actualizării: {}", e))
+                            #[cfg(target_os = "linux")]
+                            {
+                                use crate::updater::{
+                                    apply_appimage_atomic_update, detect_linux_install_kind,
+                                    LinuxInstallKind,
+                                };
+                                match detect_linux_install_kind() {
+                                    LinuxInstallKind::AppImage(target_path) => {
+                                        match apply_appimage_atomic_update(
+                                            &staged_installer,
+                                            &target_path,
+                                        ) {
+                                            Ok(()) => {
+                                                self.push_status(
+                                                    "Actualizarea AppImage a fost verificată SHA-256 și aplicată atomic! Repornește aplicația pentru noua versiune.",
+                                                );
+                                                self.available_update = None;
+                                            }
+                                            Err(e) => self.push_status(format!(
+                                                "Eroare la înlocuirea AppImage: {}",
+                                                e
+                                            )),
+                                        }
+                                    }
+                                    LinuxInstallKind::Deb => {
+                                        let _ = open::that(
+                                            self.available_update
+                                                .as_ref()
+                                                .map(|u| u.release_url.as_str())
+                                                .unwrap_or(crate::updater::RELEASES_FALLBACK_HTML_URL),
+                                        );
+                                        self.push_status(format!(
+                                            "Pachetul .deb verificat SHA-256 a fost salvat în: {}. Instalează-l cu 'sudo apt install ./{}' (nu rulăm sudo automat).",
+                                            staged_installer.display(),
+                                            staged_installer
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("CRP-Optimizer-linux-x64.deb")
+                                        ));
+                                    }
+                                    LinuxInstallKind::Tarball => {
+                                        self.push_status(format!(
+                                            "Arhiva .tar.gz verificată SHA-256 a fost salvată în: {}",
+                                            staged_installer.display()
+                                        ));
+                                        if let Some(parent) = staged_installer.parent() {
+                                            let _ = open::that(parent);
+                                        }
+                                    }
+                                }
                             }
-                        },
+                            #[cfg(not(any(windows, target_os = "linux")))]
+                            {
+                                let _ = launch_windows_installer(&staged_installer);
+                            }
+                        }
                         Err(err) => self.push_status(format!("Actualizare eșuată: {}", err)),
                     }
                 }
@@ -1899,39 +1970,52 @@ impl OptimizerApp {
                 egui_ctx.request_repaint();
             };
 
-            // Step 1/6: Windows System Restore Point
-            report_step(1, "Se creează Punctul de Restaurare Windows...");
-            if backup_state.last_restore_point.is_some() {
-                summary.push(
-                    "Punct de Restaurare Windows: deja existent (păstrat intact).".into(),
-                );
-            } else {
-                match create_system_restore_point("CRP-Optimizer Backup") {
-                    Ok(msg) => {
-                        backup_state.last_restore_point = Some(Utc::now());
-                        let _ = backup_state.save(&paths.backup_state_file);
-                        summary.push(format!("Punct de Restaurare Windows: {}", msg));
-                    }
-                    Err(e) => {
-                        warnings.push(format!(
-                            "Punct de restaurare Windows sărit ({}). Backup-ul intern rămâne activ.",
-                            e
-                        ));
+            // Step 1/6: Windows System Restore Point (skipped cleanly on Linux)
+            if cfg!(windows) {
+                report_step(1, "Se creează Punctul de Restaurare Windows...");
+                if backup_state.last_restore_point.is_some() {
+                    summary.push(
+                        "Punct de Restaurare Windows: deja existent (păstrat intact).".into(),
+                    );
+                } else {
+                    match create_system_restore_point("CRP-Optimizer Backup") {
+                        Ok(msg) => {
+                            backup_state.last_restore_point = Some(Utc::now());
+                            let _ = backup_state.save(&paths.backup_state_file);
+                            summary.push(format!("Punct de Restaurare Windows: {}", msg));
+                        }
+                        Err(e) => {
+                            warnings.push(format!(
+                                "Punct de restaurare Windows sărit ({}). Backup-ul intern rămâne activ.",
+                                e
+                            ));
+                        }
                     }
                 }
+            } else {
+                report_step(1, "Se pregătește backup-ul local user-space (zero-root)...");
+                summary.push(
+                    "Backup Linux: toate modificările sunt strict user-space și reversibile din state.json (fără root).".into(),
+                );
             }
 
-            // Step 2/6: Safe & Recommended Windows optimizations tailored to hardware
-            report_step(2, "Se aplică optimizările Windows recomandate...");
+            // Step 2/6: Safe & Recommended OS optimizations tailored to hardware
+            let step2_label = if cfg!(target_os = "linux") {
+                "Se aplică optimizările Linux recomandate (zero-root)..."
+            } else {
+                "Se aplică optimizările Windows recomandate..."
+            };
+            report_step(2, step2_label);
             let (applied, tweak_errs) = apply_all_recommended(&sys_info, &mut backup_state);
             let _ = backup_state.save(&paths.backup_state_file);
             summary.push(format!(
-                "Optimizări Windows: {} aplicate nou ({} active în total, cu backup automat).",
+                "Optimizări {}: {} aplicate nou ({} active în total, cu backup automat).",
+                if cfg!(target_os = "linux") { "Linux" } else { "Windows" },
                 applied,
                 backup_state.applied_tweak_ids().len()
             ));
             for err in tweak_errs {
-                warnings.push(format!("Optimizare Windows: {}", err));
+                warnings.push(format!("Optimizare: {}", err));
             }
 
             // Step 3/6: Java 25 + High-Performance GPU + Launcher profile
@@ -2118,10 +2202,14 @@ impl OptimizerApp {
                 summary.push("Curățare sigură: nimic de curățat momentan.".into());
             }
 
-            // Step 6/6: Check & download official GPU drivers LAST, then hand off to detached
-            // non-OpenGL helper so resetting the display driver never crashes the GUI.
+            // Step 6/6: Check & download official GPU drivers LAST (Windows only; Linux uses distro Mesa/NVIDIA packages)
             let mut driver_tasks: Vec<DriverInstallTask> = Vec::new();
-            if include_gpu_drivers {
+            if !cfg!(windows) {
+                report_step(6, "Finalizat! Driverele GPU pe Linux sunt gestionate de distribuție.");
+                summary.push(
+                    "Drivere GPU Linux: gestionate de distribuția ta (pacman / apt / dnf).".into(),
+                );
+            } else if include_gpu_drivers {
                 report_step(6, "Se verifică driverele plăcii video (GPU)...");
                 let reports = check_all_gpu_drivers(&sys_info.gpus);
                 let _ = tx.send(BgEvent::DriversChecked(reports.clone()));
@@ -2492,20 +2580,22 @@ impl OptimizerApp {
                     .color(INK_2),
                 );
                 ui.add_space(6.0);
-                if ui
-                    .checkbox(
-                        &mut self.include_gpu_drivers_in_auto,
-                        RichText::new(
-                            "Verifică și actualizează automat driverul plăcii video (NVIDIA / AMD / Intel)",
+                if cfg!(windows) {
+                    if ui
+                        .checkbox(
+                            &mut self.include_gpu_drivers_in_auto,
+                            RichText::new(
+                                "Verifică și actualizează automat driverul plăcii video (NVIDIA / AMD / Intel)",
+                            )
+                            .size(12.5)
+                            .color(INK),
                         )
-                        .size(12.5)
-                        .color(INK),
-                    )
-                    .changed()
-                {
-                    self.save_user_prefs();
+                        .changed()
+                    {
+                        self.save_user_prefs();
+                    }
+                    ui.add_space(8.0);
                 }
-                ui.add_space(8.0);
 
                 if let Some((step, total, label)) = self.auto_setup_progress.clone() {
                     let progress = (step as f32 / total as f32).clamp(0.05, 1.0);
@@ -2538,7 +2628,9 @@ impl OptimizerApp {
                         if resp.inner.clicked() {
                             self.trigger_auto_setup(ui.ctx());
                         }
-                        if pixel_button(ui, "Punct de Restaurare", PixelBtnKind::Stone).clicked() {
+                        if cfg!(windows)
+                            && pixel_button(ui, "Punct de Restaurare", PixelBtnKind::Stone).clicked()
+                        {
                             self.trigger_restore_point(ui.ctx());
                         }
                     });
@@ -2693,7 +2785,11 @@ impl OptimizerApp {
                 ui.add_space(10.0);
             }
 
-            self.render_gpu_drivers_card(ui);
+            if cfg!(target_os = "linux") {
+                self.render_linux_diagnostics_card(ui);
+            } else {
+                self.render_gpu_drivers_card(ui);
+            }
 
             ui.add_space(10.0);
 
@@ -2702,7 +2798,11 @@ impl OptimizerApp {
                 ui.label(display_text("Pașii esențiali pe scurt", 16.0).color(VIOLET_2));
                 ui.add_space(6.0);
 
-                let step1_ok = self.backup_state.last_restore_point.is_some();
+                let step1_ok = if cfg!(target_os = "linux") {
+                    true
+                } else {
+                    self.backup_state.last_restore_point.is_some()
+                };
                 let step2_ok = !self.backup_state.applied_tweak_ids().is_empty();
                 let step3_ok = self.installed_javaw.is_some();
                 let step4_ok = self.game_mode.active;
@@ -2711,9 +2811,15 @@ impl OptimizerApp {
                     render_home_step_box(
                         &mut cols[0],
                         "Pasul 1",
-                        "Punct de Restaurare Windows",
+                        if cfg!(target_os = "linux") {
+                            "Mod User-Space (fără root)"
+                        } else {
+                            "Punct de Restaurare Windows"
+                        },
                         step1_ok,
-                        if step1_ok {
+                        if cfg!(target_os = "linux") {
+                            "Nu modifică /etc și este 100% reversibil."
+                        } else if step1_ok {
                             "Creat și salvat."
                         } else {
                             "Recomandat înainte de modificări."
@@ -2722,7 +2828,11 @@ impl OptimizerApp {
                     render_home_step_box(
                         &mut cols[1],
                         "Pasul 2",
-                        "Optimizări Windows",
+                        if cfg!(target_os = "linux") {
+                            "Optimizări Linux & GPU"
+                        } else {
+                            "Optimizări Windows"
+                        },
                         step2_ok,
                         &format!(
                             "{} optimizări active (100% reversibile).",
@@ -2733,7 +2843,12 @@ impl OptimizerApp {
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if pixel_button(ui, "Deschide 2. Optimizări Windows", PixelBtnKind::Stone)
+                    let tweaks_btn = if cfg!(target_os = "linux") {
+                        "Deschide 2. Optimizări Linux"
+                    } else {
+                        "Deschide 2. Optimizări Windows"
+                    };
+                    if pixel_button(ui, tweaks_btn, PixelBtnKind::Stone)
                         .clicked()
                     {
                         self.active_tab = NavTab::WindowsTweaks;
@@ -2757,7 +2872,9 @@ impl OptimizerApp {
                 ui.horizontal_wrapped(|ui| {
                     badge_pill(
                         ui,
-                        if step1_ok {
+                        if cfg!(target_os = "linux") {
+                            "1. Mod user-space: OK"
+                        } else if step1_ok {
                             "1. Restore Point: OK"
                         } else {
                             "1. Restore Point: Neefectuat"
@@ -2770,7 +2887,13 @@ impl OptimizerApp {
                     );
                     badge_pill(
                         ui,
-                        if step2_ok {
+                        if cfg!(target_os = "linux") {
+                            if step2_ok {
+                                "2. Linux: Optimizat"
+                            } else {
+                                "2. Linux: Implicit"
+                            }
+                        } else if step2_ok {
                             "2. Windows: Optimizat"
                         } else {
                             "2. Windows: Implicit"
@@ -2923,6 +3046,107 @@ impl OptimizerApp {
                     .color(INK_2),
                 );
             });
+        });
+    }
+
+    fn render_linux_diagnostics_card(&self, ui: &mut egui::Ui) {
+        let Some(diag) = &self.sys_info.linux_diag else {
+            return;
+        };
+
+        tip_card(ui, false, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    display_text("Diagnostic Sistem Linux (doar citire)", 16.5).color(INK),
+                );
+                badge_pill(ui, "FĂRĂ ROOT", BadgeTone::Success);
+                badge_pill(ui, &diag.session_type, BadgeTone::Cyan);
+            });
+            ui.add_space(6.0);
+
+            ui.columns(2, |cols| {
+                cols[0].label(
+                    RichText::new(format!("Distribuție: {}", diag.distro_name))
+                        .size(12.5)
+                        .color(INK),
+                );
+                cols[0].label(
+                    RichText::new(format!("Sesiune grafică: {}", diag.session_type))
+                        .size(12.5)
+                        .color(INK_2),
+                );
+                let gov_txt = diag
+                    .cpu_governor
+                    .as_deref()
+                    .unwrap_or("nespecificat / gestionat de kernel");
+                cols[0].label(
+                    RichText::new(format!("CPU Governor: {}", gov_txt))
+                        .size(12.5)
+                        .color(INK_2),
+                );
+
+                cols[1].label(
+                    RichText::new(format!(
+                        "Feral GameMode (gamemoderun): {}",
+                        if diag.gamemode_available {
+                            "Instalat ✓"
+                        } else {
+                            "Neinstalat"
+                        }
+                    ))
+                    .size(12.5)
+                    .color(if diag.gamemode_available {
+                        SUCCESS
+                    } else {
+                        WARNING
+                    }),
+                );
+                let map_txt = diag
+                    .vm_max_map_count
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into());
+                cols[1].label(
+                    RichText::new(format!("vm.max_map_count: {}", map_txt))
+                        .size(12.5)
+                        .color(INK_2),
+                );
+                let gpu_summary = if diag.is_hybrid_gpu {
+                    format!(
+                        "Hybrid GPU ({})",
+                        diag.discrete_gpu_vendor
+                            .map(|v| v.label())
+                            .unwrap_or("Detectat")
+                    )
+                } else {
+                    self.sys_info.gpu_model.clone()
+                };
+                cols[1].label(
+                    RichText::new(format!("GPU: {}", gpu_summary))
+                        .size(12.5)
+                        .color(INK_2),
+                );
+            });
+
+            if !self.sys_info.gpus.is_empty() {
+                ui.add_space(4.0);
+                for g in &self.sys_info.gpus {
+                    let kind = if g.is_integrated { "iGPU" } else { "dGPU" };
+                    ui.label(
+                        RichText::new(format!("• [{}] {} ({})", kind, g.name, g.vendor.label()))
+                            .size(11.5)
+                            .color(INK_3),
+                    );
+                }
+            }
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Card strict informativ (nu modifică /etc sau setările kernel). Toate optimizările Linux sunt per-instanță, user-space și reversibile din state.json.",
+                )
+                .size(11.5)
+                .color(INK_3),
+            );
         });
     }
 
@@ -3178,7 +3402,12 @@ impl OptimizerApp {
     }
 
     fn render_tweaks_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(display_text("2. Optimizări Windows 10/11 (reversibile)", 22.0).color(INK));
+        let title = if cfg!(target_os = "linux") {
+            "2. Optimizări Linux (zero-root, user-space, reversibile)"
+        } else {
+            "2. Optimizări Windows 10/11 (reversibile)"
+        };
+        ui.label(display_text(title, 22.0).color(INK));
         ui.label(
             RichText::new(
                 "Alege ce vrei să îmbunătățești. Fiecare opțiune salvează setarea originală și poate fi anulată oricând cu 1 click.",
@@ -3186,6 +3415,31 @@ impl OptimizerApp {
             .color(INK_2),
         );
         ui.add_space(8.0);
+
+        if cfg!(target_os = "linux") {
+            let wrapper_path = self.paths.linux_launch_wrapper_script();
+            if wrapper_path.exists() {
+                tip_card(ui, false, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        badge_pill(ui, "WRAPPER ACTIV", BadgeTone::Success);
+                        ui.label(
+                            RichText::new(format!(
+                                "Wrapper comandă pentru Prism / MultiMC / Modrinth: {}",
+                                wrapper_path.display()
+                            ))
+                            .size(12.0)
+                            .color(INK),
+                        );
+                        if pixel_button(ui, "Copiază calea wrapper", PixelBtnKind::Stone).clicked() {
+                            ui.ctx()
+                                .copy_text(wrapper_path.to_string_lossy().to_string());
+                            self.push_status("Calea scriptului crp-launch.sh a fost copiată.");
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+            }
+        }
 
         ui.horizontal_wrapped(|ui| {
             if pixel_button(ui, "Aplică toate recomandările", PixelBtnKind::Primary).clicked() {
@@ -3211,7 +3465,11 @@ impl OptimizerApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.search_query)
                     .desired_width(180.0)
-                    .hint_text("ex. NVIDIA, FPS, OneDrive..."),
+                    .hint_text(if cfg!(target_os = "linux") {
+                        "ex. gamemode, PRIME, Wayland..."
+                    } else {
+                        "ex. NVIDIA, FPS, OneDrive..."
+                    }),
             );
         });
 
@@ -3223,7 +3481,7 @@ impl OptimizerApp {
             {
                 self.selected_category = None;
             }
-            for cat in TweakCategory::ALL {
+            for cat in TweakCategory::for_current_os() {
                 let is_sel = self.selected_category == Some(*cat);
                 if ui.selectable_label(is_sel, cat.label_ro()).clicked() {
                     self.selected_category = Some(*cat);
@@ -3364,6 +3622,9 @@ impl OptimizerApp {
                     } else {
                         badge_pill(ui, "Alege manual", BadgeTone::Warning);
                     }
+                    if self.selected_launcher().is_flatpak {
+                        badge_pill(ui, "FLATPAK", BadgeTone::Cyan);
+                    }
                 });
                 ui.add_space(6.0);
 
@@ -3374,10 +3635,17 @@ impl OptimizerApp {
                     .width(300.0)
                     .show_ui(ui, |ui| {
                         for (idx, item) in self.launchers.iter().enumerate() {
-                            let tag = if item.detected_on_disk {
-                                format!("{} [Detectat]", item.kind.display_name())
-                            } else {
-                                item.kind.display_name().to_string()
+                            let tag = match (item.detected_on_disk, item.is_flatpak) {
+                                (true, true) => {
+                                    format!("{} [Detectat · Flatpak]", item.kind.display_name())
+                                }
+                                (true, false) => {
+                                    format!("{} [Detectat]", item.kind.display_name())
+                                }
+                                (false, true) => {
+                                    format!("{} [Flatpak]", item.kind.display_name())
+                                }
+                                (false, false) => item.kind.display_name().to_string(),
                             };
                             if ui
                                 .selectable_value(&mut self.selected_launcher_idx, idx, tag)
@@ -3602,7 +3870,7 @@ impl OptimizerApp {
                             self.save_user_prefs();
                             self.sync_world_resolution_from_disk();
                         }
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         if pixel_button(ui, "Alege folder...", PixelBtnKind::Stone).clicked() {
                             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                                 self.custom_mc_dir = folder.to_string_lossy().to_string();
@@ -3633,8 +3901,13 @@ impl OptimizerApp {
                         .color(INK_2),
                     );
                     if let Some(p) = &self.installed_javaw {
+                        let bin_label = if cfg!(target_os = "linux") {
+                            "Cale bin/java"
+                        } else {
+                            "Cale javaw.exe"
+                        };
                         ui.label(
-                            RichText::new(format!("Cale javaw.exe: {}", p.display()))
+                            RichText::new(format!("{}: {}", bin_label, p.display()))
                                 .size(11.5)
                                 .color(SUCCESS),
                         );
@@ -4131,9 +4404,11 @@ impl OptimizerApp {
 
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
-                    "Când oprești Game Mode sau închizi aplicația, Windows revine automat exact cum era înainte.",
-                )
+                RichText::new(if cfg!(target_os = "linux") {
+                    "Pe Linux, optimizarea runtime se face sigur prin Feral GameMode (gamemoderun) fără drepturi root și fără închiderea forțată a proceselor."
+                } else {
+                    "Când oprești Game Mode sau închizi aplicația, Windows revine automat exact cum era înainte."
+                })
                 .size(12.0)
                 .color(INK_3),
             );
@@ -4146,32 +4421,68 @@ impl OptimizerApp {
 
         ui.add_space(10.0);
 
-        tip_card(ui, false, |ui| {
-            ui.label(
-                display_text(
-                    "Aplicații de fundal care pot fi închise la pornirea Game Mode",
-                    15.5,
-                )
-                .color(VIOLET_2),
-            );
-            ui.label(
-                RichText::new(
-                    "Procesele critice Windows și Minecraft (javaw.exe) sunt protejate permanent și nu vor fi închise niciodată. Discord și Steam sunt debifate implicit.",
-                )
-                .size(12.0)
-                .color(INK_2),
-            );
-            ui.add_space(6.0);
-
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                for cand in &mut self.close_candidates {
-                    ui.checkbox(
-                        &mut cand.enabled,
-                        format!("{} ({})", cand.label_ro, cand.process_name),
-                    );
-                }
+        if cfg!(target_os = "linux") {
+            let gm_avail = self
+                .sys_info
+                .linux_diag
+                .as_ref()
+                .map(|d| d.gamemode_available)
+                .unwrap_or(false);
+            tip_card(ui, false, |ui| {
+                ui.label(
+                    display_text("Feral GameMode (gamemoderun) pe Linux", 15.5).color(VIOLET_2),
+                );
+                ui.add_space(4.0);
+                badge_pill(
+                    ui,
+                    if gm_avail {
+                        "gamemoderun detectat"
+                    } else {
+                        "gamemoderun lipsește"
+                    },
+                    if gm_avail {
+                        BadgeTone::Success
+                    } else {
+                        BadgeTone::Warning
+                    },
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Pe Linux nu folosim liste de procese Windows (.exe) și nu omorâm aplicații. Activează 'Wrapper Feral GameMode (gamemoderun)' din tab-ul 2. Optimizări Linux pentru optimizare automată a governor-ului CPU și I/O la lansarea Minecraft.",
+                    )
+                    .size(12.5)
+                    .color(INK_2),
+                );
             });
-        });
+        } else {
+            tip_card(ui, false, |ui| {
+                ui.label(
+                    display_text(
+                        "Aplicații de fundal care pot fi închise la pornirea Game Mode",
+                        15.5,
+                    )
+                    .color(VIOLET_2),
+                );
+                ui.label(
+                    RichText::new(
+                        "Procesele critice Windows și Minecraft (javaw.exe) sunt protejate permanent și nu vor fi închise niciodată. Discord și Steam sunt debifate implicit.",
+                    )
+                    .size(12.0)
+                    .color(INK_2),
+                );
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for cand in &mut self.close_candidates {
+                        ui.checkbox(
+                            &mut cand.enabled,
+                            format!("{} ({})", cand.label_ro, cand.process_name),
+                        );
+                    }
+                });
+            });
+        }
     }
 
     fn render_cleaner_tab(&mut self, ui: &mut egui::Ui) {
@@ -4597,12 +4908,13 @@ impl OptimizerApp {
                     {
                         let _ = open::that(&self.paths.backups_dir);
                     }
-                    if pixel_button(
-                        ui,
-                        "Creează Punct de Restaurare Windows",
-                        PixelBtnKind::Stone,
-                    )
-                    .clicked()
+                    if cfg!(windows)
+                        && pixel_button(
+                            ui,
+                            "Creează Punct de Restaurare Windows",
+                            PixelBtnKind::Stone,
+                        )
+                        .clicked()
                     {
                         self.trigger_restore_point(ui.ctx());
                     }

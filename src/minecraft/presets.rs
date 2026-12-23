@@ -1102,6 +1102,7 @@ mod tests {
             hwid: "a".repeat(64),
             device_name: "TEST-PC (Desktop)".into(),
             is_laptop: false,
+            linux_diag: None,
         }
     }
 

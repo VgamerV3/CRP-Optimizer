@@ -172,10 +172,14 @@ fn write_startup_log(summary: &str) {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
 
-    let Some(base) = dirs::data_local_dir() else {
-        return;
+    let dir = if cfg!(target_os = "linux") {
+        crp_optimizer::paths::AppPaths::resolve().root
+    } else {
+        let Some(base) = dirs::data_local_dir() else {
+            return;
+        };
+        base.join("CartierRP").join("Optimizer")
     };
-    let dir = base.join("CartierRP").join("Optimizer");
     if fs::create_dir_all(&dir).is_err() {
         return;
     }

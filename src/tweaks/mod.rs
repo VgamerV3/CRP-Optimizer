@@ -1,26 +1,37 @@
 pub mod catalog;
+pub mod linux;
 pub mod ops;
 
-use crate::backup::{BackupEntry, BackupState, RegHive, RegValueData};
-use crate::minecraft::java::{
-    discover_all_java_executables, discover_java_runtime_dirs, find_installed_temurin_25,
-};
-use crate::minecraft::launchers::EnvRoots;
+use crate::backup::{BackupEntry, BackupState, CommandBackup, RegHive, RegValueData};
+use crate::minecraft::java::find_installed_temurin_25;
 use crate::paths::AppPaths;
-use crate::system::SystemInfo;
-use catalog::{all_tweaks, compute_recommended_pagefile_mb, TweakDef};
+use crate::system::{GpuVendor, SystemInfo};
+use catalog::{all_tweaks, compute_recommended_pagefile_mb, TargetOs, TweakDef};
+#[cfg(test)]
+use catalog::{all_tweaks_unfiltered, tweaks_for_os};
+use linux::{sync_linux_launch_artifacts, DisplayBackend, LinuxLaunchProfile};
 use ops::{
-    apply_defender_minecraft_exclusions_multi, apply_msi_mode_on_gpu_and_nic,
-    apply_nic_interrupt_steering_off, apply_nic_max_buffers, apply_ntfs_disable_last_access,
-    apply_registry_value, apply_tcp_nodelay_ack, apply_tcp_stack_autotuning,
-    apply_wifi_nic_power_latency, c_drive_free_gb, disable_scheduled_task, restore_entry,
-    set_service_start_type, stop_onedrive_process_only, stop_service_best_effort, TweakOpError,
+    apply_msi_mode_on_gpu_and_nic, apply_nic_interrupt_steering_off, apply_nic_max_buffers,
+    apply_ntfs_disable_last_access, apply_registry_value, apply_tcp_nodelay_ack,
+    apply_tcp_stack_autotuning, apply_wifi_nic_power_latency, c_drive_free_gb,
+    disable_scheduled_task, restore_entry, set_service_start_type, stop_onedrive_process_only,
+    stop_service_best_effort, TweakOpError,
 };
 
 pub fn apply_tweak(
     tweak_id: &str,
     sys: &SystemInfo,
     backup_state: &mut BackupState,
+) -> Result<String, TweakOpError> {
+    let paths = AppPaths::resolve();
+    apply_tweak_with_paths(tweak_id, sys, backup_state, &paths)
+}
+
+pub fn apply_tweak_with_paths(
+    tweak_id: &str,
+    sys: &SystemInfo,
+    backup_state: &mut BackupState,
+    paths: &AppPaths,
 ) -> Result<String, TweakOpError> {
     let tweak = find_tweak(tweak_id)
         .ok_or_else(|| TweakOpError::Failed("Optimizare necunoscuta.".into()))?;
@@ -33,8 +44,17 @@ pub fn apply_tweak(
         ));
     }
 
-    let entries = execute_tweak_ops(tweak_id, sys)?;
+    let entries = execute_tweak_ops(tweak_id, sys, paths)?;
     backup_state.record_tweak_if_absent(tweak_id, entries);
+    if tweak.target_os == TargetOs::LinuxOnly {
+        // Mutual exclusion between XWayland stability and native Wayland toggle.
+        if tweak_id == "linux_xwayland_stability" {
+            backup_state.take_tweak_snapshot("linux_native_wayland");
+        } else if tweak_id == "linux_native_wayland" {
+            backup_state.take_tweak_snapshot("linux_xwayland_stability");
+        }
+        rebuild_linux_launch_artifacts(sys, backup_state, paths)?;
+    }
     if tweak_id == "fixed_pagefile_4gb" {
         if let Some((init_mb, max_mb)) =
             compute_recommended_pagefile_mb(sys.total_ram_mb, c_drive_free_gb())
@@ -52,44 +72,139 @@ pub fn revert_tweak(
     tweak_id: &str,
     backup_state: &mut BackupState,
 ) -> Result<String, TweakOpError> {
+    let paths = AppPaths::resolve();
+    revert_tweak_with_paths(tweak_id, backup_state, &paths)
+}
+
+pub fn revert_tweak_with_paths(
+    tweak_id: &str,
+    backup_state: &mut BackupState,
+    paths: &AppPaths,
+) -> Result<String, TweakOpError> {
     let Some(snapshot) = backup_state.tweaks.get(tweak_id).cloned() else {
         return Ok("Optimizarea nu era aplicata.".into());
     };
 
-    for entry in snapshot.entries.iter().rev() {
-        restore_entry(entry)?;
+    let is_linux_profile_tweak = snapshot.entries.iter().any(|e| {
+        matches!(e, BackupEntry::Command(c) if c.kind == "linux_launch_profile")
+    });
+
+    if is_linux_profile_tweak {
+        backup_state.take_tweak_snapshot(tweak_id);
+        let current = LinuxLaunchProfile::load(&paths.linux_launch_profile_file());
+        let mut updated = current;
+        match tweak_id {
+            "linux_gamemoderun_wrapper" => updated.gamemode = false,
+            "linux_prime_offload" => updated.prime_vendor = None,
+            "linux_shader_cache_threaded_gl" => {
+                updated.threaded_gl = false;
+                updated.shader_cache_dir = None;
+            }
+            "linux_xwayland_stability" if updated.display_backend == DisplayBackend::XWayland => {
+                updated.display_backend = DisplayBackend::Default;
+            }
+            "linux_native_wayland" if updated.display_backend == DisplayBackend::NativeWayland => {
+                updated.display_backend = DisplayBackend::Default;
+            }
+            _ => {}
+        }
+        sync_linux_launch_artifacts(paths, &updated).map_err(TweakOpError::Failed)?;
+    } else {
+        for entry in snapshot.entries.iter().rev() {
+            restore_entry(entry)?;
+        }
+        backup_state.take_tweak_snapshot(tweak_id);
     }
 
-    backup_state.take_tweak_snapshot(tweak_id);
     let label = find_tweak(tweak_id)
         .map(|t| t.name_ro)
-        .unwrap_or(tweak_id);
+        .unwrap_or(match tweak_id {
+            "defender_minecraft_exclusions" => {
+                "Excluderi Windows Defender pentru Minecraft și Java 25 (legacy)"
+            }
+            other => other,
+        });
     Ok(format!("Revenit la original: {}", label))
+}
+
+fn rebuild_linux_launch_artifacts(
+    sys: &SystemInfo,
+    backup_state: &BackupState,
+    paths: &AppPaths,
+) -> Result<(), TweakOpError> {
+    let mut profile = LinuxLaunchProfile::default();
+
+    if backup_state.is_tweak_applied("linux_gamemoderun_wrapper") {
+        profile.gamemode = true;
+    }
+
+    let gpu_vendor = sys
+        .linux_diag
+        .as_ref()
+        .and_then(|d| d.discrete_gpu_vendor)
+        .or_else(|| {
+            if sys.gpu_vendor != GpuVendor::Unknown {
+                Some(sys.gpu_vendor)
+            } else {
+                None
+            }
+        });
+
+    if backup_state.is_tweak_applied("linux_prime_offload") {
+        if matches!(gpu_vendor, Some(GpuVendor::Nvidia) | Some(GpuVendor::Amd)) {
+            profile.prime_vendor = gpu_vendor;
+        }
+    }
+
+    if backup_state.is_tweak_applied("linux_shader_cache_threaded_gl") {
+        profile.threaded_gl = true;
+        if profile.prime_vendor == Some(GpuVendor::Nvidia) || gpu_vendor == Some(GpuVendor::Nvidia) {
+            profile.shader_cache_dir = Some(paths.gl_cache_dir.to_string_lossy().to_string());
+            if profile.prime_vendor.is_none() {
+                profile.prime_vendor = Some(GpuVendor::Nvidia);
+            }
+        }
+    }
+
+    if backup_state.is_tweak_applied("linux_native_wayland") {
+        profile.display_backend = DisplayBackend::NativeWayland;
+    } else if backup_state.is_tweak_applied("linux_xwayland_stability") {
+        profile.display_backend = DisplayBackend::XWayland;
+    }
+
+    sync_linux_launch_artifacts(paths, &profile).map_err(TweakOpError::Failed)
 }
 
 pub fn apply_all_recommended(
     sys: &SystemInfo,
     backup_state: &mut BackupState,
 ) -> (usize, Vec<String>) {
-    apply_tweak_batch(sys, backup_state, true)
+    let paths = AppPaths::resolve();
+    apply_tweak_batch(sys, backup_state, true, &paths)
 }
 
 pub fn apply_all_applicable(
     sys: &SystemInfo,
     backup_state: &mut BackupState,
 ) -> (usize, Vec<String>) {
-    apply_tweak_batch(sys, backup_state, false)
+    let paths = AppPaths::resolve();
+    apply_tweak_batch(sys, backup_state, false, &paths)
 }
 
 fn apply_tweak_batch(
     sys: &SystemInfo,
     backup_state: &mut BackupState,
     recommended_only: bool,
+    paths: &AppPaths,
 ) -> (usize, Vec<String>) {
     let mut applied = 0usize;
     let mut errors = Vec::new();
 
     for tweak in all_tweaks() {
+        // Explicit security guard: never auto-apply Windows Defender exclusions in any batch mode.
+        if tweak.id == "defender_minecraft_exclusions" {
+            continue;
+        }
         if recommended_only && !tweak.recommended {
             continue;
         }
@@ -100,7 +215,7 @@ fn apply_tweak_batch(
         if backup_state.is_tweak_applied(tweak.id) {
             continue;
         }
-        match apply_tweak(tweak.id, sys, backup_state) {
+        match apply_tweak_with_paths(tweak.id, sys, backup_state, paths) {
             Ok(_) => applied += 1,
             Err(e) => errors.push(format!("{}: {}", tweak.name_ro, e)),
         }
@@ -109,12 +224,20 @@ fn apply_tweak_batch(
 }
 
 pub fn revert_all_tweaks(backup_state: &mut BackupState) -> (usize, Vec<String>) {
+    let paths = AppPaths::resolve();
+    revert_all_tweaks_with_paths(backup_state, &paths)
+}
+
+pub fn revert_all_tweaks_with_paths(
+    backup_state: &mut BackupState,
+    paths: &AppPaths,
+) -> (usize, Vec<String>) {
     let ids = backup_state.applied_tweak_ids();
     let mut reverted = 0usize;
     let mut errors = Vec::new();
 
     for id in ids {
-        match revert_tweak(&id, backup_state) {
+        match revert_tweak_with_paths(&id, backup_state, paths) {
             Ok(_) => reverted += 1,
             Err(e) => errors.push(format!("{}: {}", id, e)),
         }
@@ -126,7 +249,11 @@ pub fn find_tweak(id: &str) -> Option<TweakDef> {
     all_tweaks().into_iter().find(|t| t.id == id)
 }
 
-fn execute_tweak_ops(tweak_id: &str, sys: &SystemInfo) -> Result<Vec<BackupEntry>, TweakOpError> {
+fn execute_tweak_ops(
+    tweak_id: &str,
+    sys: &SystemInfo,
+    paths: &AppPaths,
+) -> Result<Vec<BackupEntry>, TweakOpError> {
     let mut entries = Vec::new();
 
     match tweak_id {
@@ -434,29 +561,23 @@ fn execute_tweak_ops(tweak_id: &str, sys: &SystemInfo) -> Result<Vec<BackupEntry
         }
 
         "defender_minecraft_exclusions" => {
-            let roots = EnvRoots::from_env();
-            let mc_dir = roots.appdata.join(".minecraft");
-            let paths = AppPaths::resolve();
-            let temurin_dir = paths.temurin_25_dir();
-            let primary_javaw = find_installed_temurin_25(&paths)
-                .unwrap_or_else(|| temurin_dir.join("bin").join("javaw.exe"));
+            return Err(TweakOpError::Failed(
+                "Excluderile automate Windows Defender au fost eliminate din motive de securitate. Poti anula doar backup-urile vechi existente.".into(),
+            ));
+        }
 
-            let mut exclusion_dirs = vec![mc_dir, temurin_dir];
-            let modrinth_profiles = roots.appdata.join("ModrinthApp").join("profiles");
-            if modrinth_profiles.exists() {
-                exclusion_dirs.push(modrinth_profiles);
-            }
-            let modrinth_java = roots.appdata.join("ModrinthApp").join("meta").join("java_versions");
-            if modrinth_java.exists() {
-                exclusion_dirs.push(modrinth_java);
-            }
-            exclusion_dirs.extend(discover_java_runtime_dirs(&paths, &roots));
-
-            let exclusion_procs = discover_all_java_executables(Some(&primary_javaw), &paths, &roots);
-            entries.extend(apply_defender_minecraft_exclusions_multi(
-                &exclusion_dirs,
-                &exclusion_procs,
-            )?);
+        "linux_gamemoderun_wrapper"
+        | "linux_prime_offload"
+        | "linux_shader_cache_threaded_gl"
+        | "linux_xwayland_stability"
+        | "linux_native_wayland" => {
+            let prev = LinuxLaunchProfile::load(&paths.linux_launch_profile_file());
+            let prev_json = serde_json::to_string(&prev).unwrap_or_default();
+            entries.push(BackupEntry::Command(CommandBackup {
+                kind: "linux_launch_profile".into(),
+                target: tweak_id.into(),
+                original_value: prev_json,
+            }));
         }
 
         "disable_widgets_news" => {
@@ -873,7 +994,11 @@ mod tests {
 
     fn mock_sys(gpu: GpuVendor, touch: bool, ram_mb: u64) -> SystemInfo {
         SystemInfo {
-            os_name: "Windows 11".into(),
+            os_name: if cfg!(target_os = "linux") {
+                "CachyOS Linux".into()
+            } else {
+                "Windows 11".into()
+            },
             os_build: "22631".into(),
             cpu_model: "Intel Core i5-12450HX".into(),
             logical_cores: 12,
@@ -901,17 +1026,48 @@ mod tests {
             hwid: "a".repeat(64),
             device_name: "TEST-PC (Desktop)".into(),
             is_laptop: false,
+            linux_diag: if cfg!(target_os = "linux") {
+                Some(crate::system::LinuxDiagnostics {
+                    distro_name: "CachyOS Linux".into(),
+                    session_type: "Wayland".into(),
+                    gamemode_available: true,
+                    cpu_governor: Some("performance".into()),
+                    vm_max_map_count: Some(1048576),
+                    is_hybrid_gpu: true,
+                    discrete_gpu_vendor: Some(gpu),
+                })
+            } else {
+                None
+            },
         }
     }
 
     #[test]
-    fn catalog_has_at_least_35_unique_tweaks() {
-        let list = all_tweaks();
-        assert!(list.len() >= 35, "Expected >= 35 tweaks, got {}", list.len());
-        let ids: HashSet<&str> = list.iter().map(|t| t.id).collect();
-        assert_eq!(ids.len(), list.len(), "Duplicate tweak IDs found");
+    fn catalog_has_no_defender_exclusions_and_filters_by_os() {
+        let all = all_tweaks_unfiltered();
+        let ids: HashSet<&str> = all.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), all.len(), "Duplicate tweak IDs found");
+        assert!(
+            !ids.contains("defender_minecraft_exclusions"),
+            "defender_minecraft_exclusions must be removed from catalog"
+        );
+
+        let win_tweaks = tweaks_for_os(true, false);
+        assert!(win_tweaks.len() >= 35);
+        assert!(win_tweaks
+            .iter()
+            .all(|t| t.target_os == TargetOs::WindowsOnly || t.target_os == TargetOs::CrossPlatform));
+        assert!(win_tweaks.iter().all(|t| !t.id.starts_with("linux_")));
+
+        let linux_tweaks = tweaks_for_os(false, true);
+        assert!(linux_tweaks.len() >= 5);
+        assert!(linux_tweaks
+            .iter()
+            .all(|t| t.target_os == TargetOs::LinuxOnly || t.target_os == TargetOs::CrossPlatform));
+        assert!(linux_tweaks.iter().all(|t| t.id.starts_with("linux_")));
     }
 
+    #[cfg(windows)]
     #[test]
     fn nvidia_and_touch_tweaks_are_hardware_gated() {
         let amd_touch = mock_sys(GpuVendor::Amd, true, 16384);
@@ -928,15 +1084,21 @@ mod tests {
 
     #[test]
     fn apply_all_recommended_and_revert_all_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().to_path_buf());
         let sys = mock_sys(GpuVendor::Nvidia, false, 16384);
         let mut state = BackupState::default();
 
-        let (applied, errors) = apply_all_recommended(&sys, &mut state);
+        let (applied, errors) = apply_tweak_batch(&sys, &mut state, true, &paths);
         assert!(errors.is_empty(), "Unexpected errors: {:?}", errors);
+        assert!(!state.is_tweak_applied("defender_minecraft_exclusions"));
+        #[cfg(windows)]
         assert!(applied >= 25);
+        #[cfg(target_os = "linux")]
+        assert_eq!(applied, 4);
         assert_eq!(state.applied_tweak_ids().len(), applied);
 
-        let (reverted, rev_errors) = revert_all_tweaks(&mut state);
+        let (reverted, rev_errors) = revert_all_tweaks_with_paths(&mut state, &paths);
         assert!(rev_errors.is_empty(), "Unexpected revert errors: {:?}", rev_errors);
         assert_eq!(reverted, applied);
         assert!(state.applied_tweak_ids().is_empty());
@@ -944,21 +1106,33 @@ mod tests {
 
     #[test]
     fn apply_all_applicable_and_revert_all_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().to_path_buf());
         let sys = mock_sys(GpuVendor::Nvidia, false, 16384);
         let mut state = BackupState::default();
 
-        let expected_applicable = all_tweaks()
-            .iter()
-            .filter(|t| t.applicability(&sys).0)
-            .count();
-        let (applied, errors) = apply_all_applicable(&sys, &mut state);
+        let (applied, errors) = apply_tweak_batch(&sys, &mut state, false, &paths);
         assert!(errors.is_empty(), "Unexpected errors: {:?}", errors);
-        assert_eq!(applied, expected_applicable);
-        assert_eq!(state.applied_tweak_ids().len(), applied);
+        assert!(!state.is_tweak_applied("defender_minecraft_exclusions"));
+        #[cfg(windows)]
+        {
+            let expected_applicable = all_tweaks()
+                .iter()
+                .filter(|t| t.applicability(&sys).0)
+                .count();
+            assert_eq!(applied, expected_applicable);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // linux_xwayland_stability and linux_native_wayland are mutually exclusive.
+            assert!(applied >= 4);
+        }
+        let final_active = state.applied_tweak_ids().len();
+        assert!(final_active <= applied);
 
-        let (reverted, rev_errors) = revert_all_tweaks(&mut state);
+        let (reverted, rev_errors) = revert_all_tweaks_with_paths(&mut state, &paths);
         assert!(rev_errors.is_empty(), "Unexpected revert errors: {:?}", rev_errors);
-        assert_eq!(reverted, applied);
+        assert_eq!(reverted, final_active);
         assert!(state.applied_tweak_ids().is_empty());
     }
 
@@ -978,6 +1152,7 @@ mod tests {
         assert_eq!(compute_recommended_pagefile_mb(16384, 32), Some((8192, 8192)));
     }
 
+    #[cfg(windows)]
     #[test]
     fn low_ram_4gb_enables_fixed_pagefile_and_disables_sysmain() {
         let low = mock_sys(GpuVendor::Intel, false, 4096);
@@ -998,15 +1173,15 @@ mod tests {
         apply_tweak("disable_widgets_news", &low, &mut state).unwrap();
         apply_tweak("disable_background_uwp_apps", &low, &mut state).unwrap();
         apply_tweak("disable_gamebar_presence_writer", &low, &mut state).unwrap();
-        apply_tweak("defender_minecraft_exclusions", &low, &mut state).unwrap();
         apply_tweak("java_fullscreen_bypass", &low, &mut state).unwrap();
 
-        assert_eq!(state.applied_tweak_ids().len(), 7);
+        assert_eq!(state.applied_tweak_ids().len(), 6);
         let (reverted, errs) = revert_all_tweaks(&mut state);
         assert!(errs.is_empty());
-        assert_eq!(reverted, 7);
+        assert_eq!(reverted, 6);
     }
 
+    #[cfg(windows)]
     #[test]
     fn tcp_wifi_low_latency_tweaks_are_recommended_and_reversible() {
         let sys = mock_sys(GpuVendor::Intel, false, 8192);

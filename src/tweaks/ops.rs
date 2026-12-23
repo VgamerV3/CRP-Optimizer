@@ -9,7 +9,7 @@ use crate::backup::{
 pub enum TweakOpError {
     #[error("Acces respins (ruleaza CRP-Optimizer ca Administrator).")]
     AccessDenied,
-    #[error("Operatiunea Windows a esuat: {0}")]
+    #[error("Operatiunea de optimizare a esuat: {0}")]
     Failed(String),
 }
 
@@ -319,54 +319,177 @@ pub fn restore_command_backup(backup: &CommandBackup) -> Result<(), TweakOpError
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         } else if backup.kind == "defender_exclusion_path" {
-            if is_safe_defender_target(&backup.target) {
-                let _ = Command::new("powershell.exe")
-                    .env("CRP_MP_TARGET", &backup.target)
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-Command",
-                        "Remove-MpPreference -ExclusionPath $env:CRP_MP_TARGET -ErrorAction SilentlyContinue",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+            if !is_safe_defender_target(&backup.target) {
+                return Err(TweakOpError::Failed(
+                    "Cale invalida pentru eliminarea excluderii Windows Defender.".into(),
+                ));
+            }
+            let out = Command::new("powershell.exe")
+                .env("CRP_MP_TARGET", &backup.target)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; Remove-MpPreference -ExclusionPath $env:CRP_MP_TARGET",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| TweakOpError::Failed(format!("Eliminare excludere Defender (path) esuata: {}", e)))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(TweakOpError::Failed(format!(
+                    "Remove-MpPreference -ExclusionPath a esuat (exit {:?}): {}",
+                    out.status.code(),
+                    if stderr.is_empty() { "eroare necunoscuta" } else { &stderr }
+                )));
+            }
+            let verify = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; (Get-MpPreference).ExclusionPath | ForEach-Object { $_ }",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| TweakOpError::Failed(format!("Verificare Get-MpPreference esuata: {}", e)))?;
+            if !verify.status.success() {
+                let stderr = String::from_utf8_lossy(&verify.stderr).trim().to_string();
+                return Err(TweakOpError::Failed(format!(
+                    "Verificarea eliminarii excluderii Defender a esuat (exit {:?}): {}",
+                    verify.status.code(),
+                    if stderr.is_empty() { "eroare necunoscuta" } else { &stderr }
+                )));
+            }
+            let stdout = String::from_utf8_lossy(&verify.stdout);
+            if is_mp_preference_target_present(&stdout, &backup.target) {
+                return Err(TweakOpError::Failed(format!(
+                    "Excluderea Windows Defender '{}' este inca prezenta dupa eliminare (Get-MpPreference).",
+                    backup.target
+                )));
             }
         } else if backup.kind == "defender_exclusion_process" {
-            if is_safe_defender_target(&backup.target) {
-                let _ = Command::new("powershell.exe")
-                    .env("CRP_MP_TARGET", &backup.target)
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-Command",
-                        "Remove-MpPreference -ExclusionProcess $env:CRP_MP_TARGET -ErrorAction SilentlyContinue",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+            if !is_safe_defender_target(&backup.target) {
+                return Err(TweakOpError::Failed(
+                    "Proces invalid pentru eliminarea excluderii Windows Defender.".into(),
+                ));
+            }
+            let out = Command::new("powershell.exe")
+                .env("CRP_MP_TARGET", &backup.target)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; Remove-MpPreference -ExclusionProcess $env:CRP_MP_TARGET",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| TweakOpError::Failed(format!("Eliminare excludere Defender (process) esuata: {}", e)))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(TweakOpError::Failed(format!(
+                    "Remove-MpPreference -ExclusionProcess a esuat (exit {:?}): {}",
+                    out.status.code(),
+                    if stderr.is_empty() { "eroare necunoscuta" } else { &stderr }
+                )));
+            }
+            let verify = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; (Get-MpPreference).ExclusionProcess | ForEach-Object { $_ }",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| TweakOpError::Failed(format!("Verificare Get-MpPreference esuata: {}", e)))?;
+            if !verify.status.success() {
+                let stderr = String::from_utf8_lossy(&verify.stderr).trim().to_string();
+                return Err(TweakOpError::Failed(format!(
+                    "Verificarea eliminarii excluderii procesului Defender a esuat (exit {:?}): {}",
+                    verify.status.code(),
+                    if stderr.is_empty() { "eroare necunoscuta" } else { &stderr }
+                )));
+            }
+            let stdout = String::from_utf8_lossy(&verify.stdout);
+            if is_mp_preference_target_present(&stdout, &backup.target) {
+                return Err(TweakOpError::Failed(format!(
+                    "Excluderea de proces Windows Defender '{}' este inca prezenta dupa eliminare (Get-MpPreference).",
+                    backup.target
+                )));
             }
         } else if backup.kind == "defender_scan_cpu_load" {
-            if let Ok(val) = backup.original_value.trim().parse::<u32>() {
-                if (5..=100).contains(&val) {
-                    let script = format!(
-                        "Set-MpPreference -ScanAvgCPULoadFactor {} -ErrorAction SilentlyContinue",
-                        val
-                    );
-                    let _ = Command::new("powershell.exe")
-                        .args([
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-ExecutionPolicy",
-                            "Bypass",
-                            "-Command",
-                            &script,
-                        ])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
-                }
+            let val = backup.original_value.trim().parse::<u32>().map_err(|_| {
+                TweakOpError::Failed(format!(
+                    "Valoare invalida pentru ScanAvgCPULoadFactor: '{}'.",
+                    backup.original_value
+                ))
+            })?;
+            if !(5..=100).contains(&val) {
+                return Err(TweakOpError::Failed(format!(
+                    "Valoarea ScanAvgCPULoadFactor ({}) este in afara intervalului sigur 5..=100.",
+                    val
+                )));
+            }
+            let script = format!(
+                "$ErrorActionPreference = 'Stop'; Set-MpPreference -ScanAvgCPULoadFactor {}",
+                val
+            );
+            let out = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &script,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| TweakOpError::Failed(format!("Restaurare ScanAvgCPULoadFactor esuata: {}", e)))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(TweakOpError::Failed(format!(
+                    "Set-MpPreference -ScanAvgCPULoadFactor {} a esuat (exit {:?}): {}",
+                    val,
+                    out.status.code(),
+                    if stderr.is_empty() { "eroare necunoscuta" } else { &stderr }
+                )));
+            }
+            let verify = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; (Get-MpPreference).ScanAvgCPULoadFactor",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| TweakOpError::Failed(format!("Verificare ScanAvgCPULoadFactor esuata: {}", e)))?;
+            if !verify.status.success() {
+                let stderr = String::from_utf8_lossy(&verify.stderr).trim().to_string();
+                return Err(TweakOpError::Failed(format!(
+                    "Verificarea ScanAvgCPULoadFactor a esuat (exit {:?}): {}",
+                    verify.status.code(),
+                    if stderr.is_empty() { "eroare necunoscuta" } else { &stderr }
+                )));
+            }
+            let actual = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+            if actual != val.to_string() {
+                return Err(TweakOpError::Failed(format!(
+                    "ScanAvgCPULoadFactor nu a revenit la {} (valoare raportata de Get-MpPreference: '{}').",
+                    val, actual
+                )));
             }
         } else if backup.kind == "netsh_tcp_global"
             && is_valid_netsh_tcp_setting(&backup.target, &backup.original_value)
@@ -382,7 +505,17 @@ pub fn restore_command_backup(backup: &CommandBackup) -> Result<(), TweakOpError
 
     #[cfg(not(windows))]
     {
-        let _ = backup;
+        if backup.kind == "linux_launch_profile" {
+            let paths = crate::paths::AppPaths::resolve();
+            let profile: crate::tweaks::linux::LinuxLaunchProfile =
+                if backup.original_value.trim().is_empty() {
+                    crate::tweaks::linux::LinuxLaunchProfile::default()
+                } else {
+                    serde_json::from_str(&backup.original_value).unwrap_or_default()
+                };
+            crate::tweaks::linux::sync_linux_launch_artifacts(&paths, &profile)
+                .map_err(TweakOpError::Failed)?;
+        }
         Ok(())
     }
 }
@@ -989,6 +1122,17 @@ pub fn is_safe_defender_target(input: &str) -> bool {
         && !trimmed.chars().any(|c| c.is_control())
 }
 
+/// Checks whether a target path/process is still listed in `Get-MpPreference` line output.
+pub fn is_mp_preference_target_present(get_mp_output: &str, target: &str) -> bool {
+    let needle = target.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    get_mp_output
+        .lines()
+        .any(|line| line.trim().to_ascii_lowercase() == needle)
+}
+
 /// Adds reversible Windows Defender exclusions for `.minecraft`, Temurin 25 directory,
 /// Modrinth bundled Java directories, Official Launcher runtime directories, and exact
 /// `javaw.exe` / `java.exe` paths, and caps `ScanAvgCPULoadFactor` to 20.
@@ -1402,5 +1546,23 @@ Stare coalescență segmente primire  : activat\n";
         assert!(!is_safe_defender_target(""));
         assert!(!is_safe_defender_target("C:\\Users\\Alex\n; calc.exe"));
         assert!(!is_safe_defender_target("C:\\Users\\Alex\0bad"));
+    }
+
+    #[test]
+    fn mp_preference_presence_check_matches_case_insensitively() {
+        let output = "C:\\Users\\Alex\\.minecraft\r\nC:\\Tools\\java\\bin\\javaw.exe\r\n";
+        assert!(is_mp_preference_target_present(
+            output,
+            "c:\\users\\alex\\.minecraft"
+        ));
+        assert!(is_mp_preference_target_present(
+            output,
+            "C:\\Tools\\Java\\Bin\\javaw.exe"
+        ));
+        assert!(!is_mp_preference_target_present(
+            output,
+            "C:\\Users\\Alex\\other"
+        ));
+        assert!(!is_mp_preference_target_present("", "C:\\Users\\Alex\\.minecraft"));
     }
 }

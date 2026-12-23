@@ -18,7 +18,7 @@ use crate::tweaks::ops::apply_registry_value;
 pub enum JavaError {
     #[error("Nu s-a putut contacta API-ul Adoptium pentru descarcarea Java 25.")]
     Network,
-    #[error("Nu a fost gasit un pachet Temurin Java 25 compatibil Windows x64.")]
+    #[error("Nu a fost gasit un pachet Temurin Java 25 compatibil cu acest sistem (x64).")]
     NotFound,
     #[error("Verificarea SHA-256 pentru arhiva Temurin Java 25 a esuat.")]
     ChecksumFailed,
@@ -191,40 +191,35 @@ struct AdoptiumPackage {
     checksum: String,
 }
 
-/// Locates an already-installed `javaw.exe` inside `%LOCALAPPDATA%\CRP-Optimizer\java\temurin-25\`.
+/// Locates an already-installed Java binary (`javaw.exe` on Windows, `java` on Linux/Unix)
+/// inside the app's `java/temurin-25/` directory.
 pub fn find_installed_temurin_25(paths: &AppPaths) -> Option<PathBuf> {
     let base = paths.temurin_25_dir();
     if !base.exists() {
         return None;
     }
-    let direct = base.join("bin").join("javaw.exe");
-    if direct.exists() {
-        return Some(direct);
-    }
-    if let Ok(entries) = fs::read_dir(&base) {
-        for entry in entries.flatten() {
-            let candidate = entry.path().join("bin").join("javaw.exe");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    find_java_bin_in_dir(&base)
 }
 
-/// Downloads, SHA-256 verifies, and extracts Eclipse Adoptium Temurin Java 25 (Windows x64)
-/// into `%LOCALAPPDATA%\CRP-Optimizer\java\temurin-25\`.
+/// Downloads, SHA-256 verifies, and extracts Eclipse Adoptium Temurin Java 25
+/// (Windows x64 `.zip` or Linux x64 `.tar.gz`) into `java/temurin-25/`.
 pub fn download_and_install_temurin_25(paths: &AppPaths) -> Result<(PathBuf, String), JavaError> {
     let client = build_strict_client(DOWNLOAD_ALLOWED_HOSTS, 180).map_err(|_| JavaError::Network)?;
 
+    let os_param = if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "windows"
+    };
+
     // Try JRE first, fall back to JDK if JRE isn't published for a point release
     let urls = [
-        "https://api.adoptium.net/v3/assets/latest/25/hotspot?architecture=x64&image_type=jre&os=windows&vendor=eclipse",
-        "https://api.adoptium.net/v3/assets/latest/25/hotspot?architecture=x64&image_type=jdk&os=windows&vendor=eclipse",
+        format!("https://api.adoptium.net/v3/assets/latest/25/hotspot?architecture=x64&image_type=jre&os={os_param}&vendor=eclipse"),
+        format!("https://api.adoptium.net/v3/assets/latest/25/hotspot?architecture=x64&image_type=jdk&os={os_param}&vendor=eclipse"),
     ];
 
     let mut chosen: Option<AdoptiumAsset> = None;
-    for url in urls {
+    for url in &urls {
         if let Ok(resp) = client.get(url).send() {
             if resp.status().is_success() {
                 if let Ok(mut list) = resp.json::<Vec<AdoptiumAsset>>() {
@@ -260,17 +255,24 @@ pub fn download_and_install_temurin_25(paths: &AppPaths) -> Result<(PathBuf, Str
     }
     fs::create_dir_all(&staging_dir).map_err(|e| JavaError::Io(e.to_string()))?;
 
-    if let Err(e) = extract_zip_safely(&bytes, &staging_dir) {
+    let extract_res = if cfg!(target_os = "linux") {
+        extract_targz_safely(&bytes, &staging_dir)
+    } else {
+        extract_zip_safely(&bytes, &staging_dir)
+    };
+    if let Err(e) = extract_res {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(e);
     }
 
-    // Verify extracted runtime actually contains bin/javaw.exe before replacing any existing install
-    let staging_has_javaw = find_javaw_in_dir(&staging_dir).is_some();
-    if !staging_has_javaw {
+    // Verify extracted runtime actually contains bin/javaw.exe (Windows) or bin/java (Linux)
+    let Some(staging_java) = find_java_bin_in_dir(&staging_dir) else {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(JavaError::NotFound);
-    }
+    };
+
+    #[cfg(unix)]
+    ensure_executable(&staging_java).map_err(|e| JavaError::Io(e.to_string()))?;
 
     if target_dir.exists() {
         if let Err(e) = fs::remove_dir_all(&target_dir) {
@@ -283,24 +285,136 @@ pub fn download_and_install_temurin_25(paths: &AppPaths) -> Result<(PathBuf, Str
         return Err(JavaError::Io(e.to_string()));
     }
 
-    let javaw = find_installed_temurin_25(paths).ok_or(JavaError::NotFound)?;
-    Ok((javaw, asset.release_name))
+    let java_bin = find_installed_temurin_25(paths).ok_or(JavaError::NotFound)?;
+    #[cfg(unix)]
+    ensure_executable(&java_bin).map_err(|e| JavaError::Io(e.to_string()))?;
+
+    Ok((java_bin, asset.release_name))
 }
 
-fn find_javaw_in_dir(base: &Path) -> Option<PathBuf> {
-    let direct = base.join("bin").join("javaw.exe");
+#[cfg(unix)]
+fn ensure_executable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms)
+}
+
+fn find_java_bin_in_dir(base: &Path) -> Option<PathBuf> {
+    let rel_name = if cfg!(windows) { "javaw.exe" } else { "java" };
+    let direct = base.join("bin").join(rel_name);
     if direct.exists() {
         return Some(direct);
     }
     if let Ok(entries) = fs::read_dir(base) {
         for entry in entries.flatten() {
-            let candidate = entry.path().join("bin").join("javaw.exe");
+            let candidate = entry.path().join("bin").join(rel_name);
             if candidate.exists() {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+pub fn extract_targz_safely(targz_bytes: &[u8], dest: &Path) -> Result<(), JavaError> {
+    use flate2::read::GzDecoder;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Component;
+    use tar::{Archive, EntryType};
+
+    const MAX_TAR_ENTRIES: usize = 25_000;
+    const MAX_EXTRACTED_BYTES: u64 = 1_536 * 1024 * 1024; // 1.5 GiB tar-bomb ceiling
+
+    let gz = GzDecoder::new(io::Cursor::new(targz_bytes));
+    let mut archive = Archive::new(gz);
+    archive.set_preserve_permissions(true);
+    archive.set_unpack_xattrs(false);
+
+    let canon_dest = fs::canonicalize(dest).map_err(|e| JavaError::Io(e.to_string()))?;
+    let mut entry_count: usize = 0;
+    let mut total_written: u64 = 0;
+
+    let entries = archive.entries().map_err(|e| JavaError::Io(e.to_string()))?;
+    for entry_res in entries {
+        entry_count += 1;
+        if entry_count > MAX_TAR_ENTRIES {
+            return Err(JavaError::Io(
+                "Arhiva Java 25 contine prea multe fisiere.".into(),
+            ));
+        }
+
+        let mut entry = entry_res.map_err(|e| JavaError::Io(e.to_string()))?;
+        let entry_type = entry.header().entry_type();
+
+        // Reject absolute paths and path traversal (tar-slip)
+        let rel_path = entry
+            .path()
+            .map_err(|e| JavaError::Io(e.to_string()))?
+            .into_owned();
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return Err(JavaError::Io(
+                "Arhiva Java 25 contine o cale nesigura (tar-slip blocat).".into(),
+            ));
+        }
+        if rel_path.as_os_str().is_empty() {
+            continue;
+        }
+
+        let out_path = canon_dest.join(&rel_path);
+        match entry_type {
+            EntryType::Directory => {
+                fs::create_dir_all(&out_path).map_err(|e| JavaError::Io(e.to_string()))?;
+            }
+            EntryType::Regular | EntryType::Continuous => {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| JavaError::Io(e.to_string()))?;
+                    let canon_parent =
+                        fs::canonicalize(parent).map_err(|e| JavaError::Io(e.to_string()))?;
+                    if !canon_parent.starts_with(&canon_dest) {
+                        return Err(JavaError::Io(
+                            "Extragere in afara directorului tinta blocata.".into(),
+                        ));
+                    }
+                }
+                let mode = entry.header().mode().unwrap_or(0o644);
+                let remaining = MAX_EXTRACTED_BYTES.saturating_sub(total_written);
+                let mut limited = io::Read::take(&mut entry, remaining.saturating_add(1));
+                let mut outfile =
+                    fs::File::create(&out_path).map_err(|e| JavaError::Io(e.to_string()))?;
+                let written =
+                    io::copy(&mut limited, &mut outfile).map_err(|e| JavaError::Io(e.to_string()))?;
+                total_written = total_written.saturating_add(written);
+                if total_written > MAX_EXTRACTED_BYTES {
+                    return Err(JavaError::Io(
+                        "Arhiva Java 25 depaseste limita maxima de extragere (1.5 GB).".into(),
+                    ));
+                }
+                // Preserve execute bit cleanly (and never set setuid/setgid)
+                let safe_mode = mode & 0o0755;
+                let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(safe_mode));
+            }
+            EntryType::Symlink | EntryType::Link => {
+                // Skip symlinks/hardlinks inside tarballs to eliminate link-escape risks;
+                // Adoptium JRE/JDK archives on Linux contain real files for bin/java.
+                continue;
+            }
+            _ => continue,
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn extract_targz_safely(_targz_bytes: &[u8], _dest: &Path) -> Result<(), JavaError> {
+    Err(JavaError::Io("Extragerea .tar.gz este suportata doar pe Linux.".into()))
 }
 
 fn extract_zip_safely(zip_bytes: &[u8], dest: &Path) -> Result<(), JavaError> {
@@ -364,7 +478,8 @@ fn extract_zip_safely(zip_bytes: &[u8], dest: &Path) -> Result<(), JavaError> {
     Ok(())
 }
 
-/// Recursively collects `javaw.exe` and `java.exe` files up to `max_depth` below `root`.
+/// Recursively collects Java executables (`javaw.exe`/`java.exe` on Windows, `java` on Linux)
+/// up to `max_depth` below `root`.
 fn collect_java_exes_recursive(root: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
     if max_depth == 0 || !root.exists() {
         return;
@@ -385,7 +500,7 @@ fn collect_java_exes_recursive(root: &Path, max_depth: usize, out: &mut Vec<Path
         } else if meta.is_file() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 let lower = name.to_ascii_lowercase();
-                if lower == "javaw.exe" || lower == "java.exe" {
+                if lower == "javaw.exe" || lower == "java.exe" || (cfg!(unix) && lower == "java") {
                     out.push(path);
                 }
             }
@@ -393,13 +508,38 @@ fn collect_java_exes_recursive(root: &Path, max_depth: usize, out: &mut Vec<Path
     }
 }
 
-/// Returns launcher and runtime Java root directories to register for dGPU routing
-/// and Windows Defender exclusions (Modrinth bundled Java, Adoptium/Temurin, Official Launcher).
+/// Returns launcher and runtime Java root directories to discover installed Java binaries
+/// (Modrinth bundled Java, Adoptium/Temurin, Official Launcher, or Linux JVM roots).
 pub fn discover_java_runtime_dirs(paths: &AppPaths, roots: &EnvRoots) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let temurin_dir = paths.temurin_25_dir();
     if temurin_dir.exists() {
         dirs.push(temurin_dir);
+    }
+
+    if cfg!(target_os = "linux") {
+        let modrinth_native = roots.localappdata.join("ModrinthApp").join("meta").join("java_versions");
+        if modrinth_native.exists() {
+            dirs.push(modrinth_native);
+        }
+        let modrinth_flatpak = roots
+            .flatpak_app_dir("com.modrinth.ModrinthApp")
+            .join("data")
+            .join("ModrinthApp")
+            .join("meta")
+            .join("java_versions");
+        if modrinth_flatpak.exists() {
+            dirs.push(modrinth_flatpak);
+        }
+        let sdkman = roots.userprofile.join(".sdkman").join("candidates").join("java");
+        if sdkman.exists() {
+            dirs.push(sdkman);
+        }
+        let usr_jvm = PathBuf::from("/usr/lib/jvm");
+        if usr_jvm.exists() {
+            dirs.push(usr_jvm);
+        }
+        return dirs;
     }
 
     let modrinth_java = roots.appdata.join("ModrinthApp").join("meta").join("java_versions");
@@ -495,13 +635,22 @@ pub fn enable_high_perf_gpu_for_java(
 
 /// Registers High-Performance GPU acceleration (`GpuPreference=2;`) for the primary Java
 /// runtime plus Modrinth bundled Java executables, Official Launcher runtimes, and system
-/// Adoptium/Temurin Java binaries.
+/// Adoptium/Temurin Java binaries on Windows. On Linux, PRIME offload is configured per-instance
+/// via the Linux optimizations tab instead of Windows registry keys.
 pub fn enable_high_perf_gpu_for_all_javas(
     primary_javaw: Option<&Path>,
     paths: &AppPaths,
     roots: &EnvRoots,
     backup_state: &mut BackupState,
 ) -> Result<String, JavaError> {
+    if cfg!(not(windows)) {
+        let _ = (primary_javaw, paths, roots, backup_state);
+        return Ok(
+            "Pe Linux, selectarea GPU dedicat (PRIME offload) se configurează per-instanță din tab-ul 2. Optimizări Linux."
+                .into(),
+        );
+    }
+
     let targets = discover_all_java_executables(primary_javaw, paths, roots);
     if targets.is_empty() {
         return Err(JavaError::NotFound);
@@ -719,12 +868,71 @@ mod tests {
         let found = discover_all_java_executables(Some(&adoptium_javaw), &paths, &roots);
         assert!(found.contains(&adoptium_javaw));
         assert!(found.contains(&adoptium_java));
-        assert!(found.contains(&modrinth_javaw));
-        assert!(found.contains(&modrinth_java));
-        assert!(found.contains(&official_javaw));
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(found.contains(&modrinth_javaw));
+            assert!(found.contains(&modrinth_java));
+            assert!(found.contains(&official_javaw));
+        }
 
         let dirs = discover_java_runtime_dirs(&paths, &roots);
-        assert!(dirs.iter().any(|d| d.ends_with("ModrinthApp/meta/java_versions")));
         assert!(dirs.iter().any(|d| d.ends_with("temurin-25")));
+        #[cfg(not(target_os = "linux"))]
+        assert!(dirs.iter().any(|d| d.ends_with("ModrinthApp/meta/java_versions")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_targz_extraction_installs_executable_java_and_blocks_traversal() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("temurin-25");
+        fs::create_dir_all(&dest).unwrap();
+
+        let mut tar_buf = Vec::new();
+        {
+            let gz = GzEncoder::new(&mut tar_buf, Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            let payload = b"#!/bin/sh\necho java-25\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "jdk-25/bin/java", &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        extract_targz_safely(&tar_buf, &dest).unwrap();
+        let java_bin = find_java_bin_in_dir(&dest).unwrap();
+        assert!(java_bin.ends_with("jdk-25/bin/java"));
+        let mode = fs::metadata(&java_bin).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+
+        // Traversal entry must be rejected
+        let mut bad_tar = Vec::new();
+        {
+            let gz = GzEncoder::new(&mut bad_tar, Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            let payload = b"evil";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            // Craft raw path with ..
+            header.set_path("safe.txt").unwrap();
+            let raw = header.as_mut_bytes();
+            let evil_path = b"../escape.txt";
+            raw[..100].fill(0);
+            raw[..evil_path.len()].copy_from_slice(evil_path);
+            header.set_cksum();
+            builder.append(&header, &payload[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        assert!(extract_targz_safely(&bad_tar, &dest).is_err());
     }
 }

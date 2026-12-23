@@ -190,6 +190,17 @@ impl HybridCpuLayout {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxDiagnostics {
+    pub distro_name: String,
+    pub session_type: String,
+    pub gamemode_available: bool,
+    pub cpu_governor: Option<String>,
+    pub vm_max_map_count: Option<u64>,
+    pub is_hybrid_gpu: bool,
+    pub discrete_gpu_vendor: Option<GpuVendor>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemInfo {
     pub os_name: String,
@@ -214,6 +225,8 @@ pub struct SystemInfo {
     pub device_name: String,
     #[serde(default)]
     pub is_laptop: bool,
+    #[serde(default)]
+    pub linux_diag: Option<LinuxDiagnostics>,
 }
 
 impl SystemInfo {
@@ -224,9 +237,11 @@ impl SystemInfo {
                 .with_memory(MemoryRefreshKind::everything()),
         );
 
-        let os_name = System::long_os_version()
-            .or_else(System::name)
-            .unwrap_or_else(|| "Unknown OS".into());
+        let os_name = detect_os_name().unwrap_or_else(|| {
+            System::long_os_version()
+                .or_else(System::name)
+                .unwrap_or_else(|| "Unknown OS".into())
+        });
         let os_build = detect_os_build().unwrap_or_else(|| {
             System::os_version().unwrap_or_else(|| "unknown".into())
         });
@@ -265,6 +280,7 @@ impl SystemInfo {
         let is_laptop = detect_is_laptop();
         let host = System::host_name();
         let device_name = build_device_name(host.as_deref(), is_laptop);
+        let linux_diag = detect_linux_diagnostics(&os_name, &gpus);
 
         Self {
             os_name,
@@ -285,6 +301,7 @@ impl SystemInfo {
             hwid,
             device_name,
             is_laptop,
+            linux_diag,
         }
     }
 
@@ -346,7 +363,13 @@ pub fn build_device_name(host: Option<&str>, is_laptop: bool) -> String {
         .trim()
         .to_string();
     let base = if cleaned_host.is_empty() {
-        if is_laptop {
+        if cfg!(target_os = "linux") {
+            if is_laptop {
+                "Laptop Linux".to_string()
+            } else {
+                "PC Linux".to_string()
+            }
+        } else if is_laptop {
             "Laptop Windows".to_string()
         } else {
             "PC Windows".to_string()
@@ -380,6 +403,210 @@ fn compute_hwid(cpu_model: &str) -> String {
     let machine_guid = read_machine_guid().unwrap_or_else(|| "unknown-machine".into());
     let board_id = read_baseboard_fingerprint().unwrap_or_else(|| "unknown-board".into());
     hash_hwid_parts(&machine_guid, cpu_model, &board_id)
+}
+
+/// Parses Linux `/etc/os-release` content into a clean human-readable distro name.
+pub fn parse_os_release(content: &str) -> Option<String> {
+    let mut pretty = None;
+    let mut name = None;
+    let mut version_id = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, raw_v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let v = raw_v
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        if v.is_empty() {
+            continue;
+        }
+        match k.trim() {
+            "PRETTY_NAME" => pretty = Some(v),
+            "NAME" => name = Some(v),
+            "VERSION_ID" => version_id = Some(v),
+            _ => {}
+        }
+    }
+    if let Some(p) = pretty {
+        return Some(p);
+    }
+    match (name, version_id) {
+        (Some(n), Some(ver)) => Some(format!("{} {}", n, ver)),
+        (Some(n), None) => Some(n),
+        _ => None,
+    }
+}
+
+/// Resolves the Linux graphical session type from environment variables (read-only).
+pub fn detect_session_type_from_env(
+    wayland_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+    display: Option<&str>,
+) -> String {
+    if wayland_display
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return "Wayland".into();
+    }
+    if let Some(st) = xdg_session_type {
+        match st.trim().to_ascii_lowercase().as_str() {
+            "wayland" => return "Wayland".into(),
+            "x11" => return "X11".into(),
+            other if !other.is_empty() => return other.to_string(),
+            _ => {}
+        }
+    }
+    if display.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return "X11".into();
+    }
+    "Unknown".into()
+}
+
+/// Normalizes a sysfs PCI hex ID like `"0x10de\n"` into `"10DE"`.
+pub fn parse_sysfs_hex_id(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .to_ascii_uppercase();
+    if trimmed.len() == 4 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// Parses `lspci -nn` output lines for VGA / 3D / Display controllers, returning
+/// `(vendor_hex, device_hex, clean_name)`.
+pub fn parse_lspci_gpus(output: &str) -> Vec<(Option<String>, Option<String>, String)> {
+    let mut results = Vec::new();
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        let is_gpu = lower.contains("vga compatible controller")
+            || lower.contains("3d controller")
+            || lower.contains("display controller");
+        if !is_gpu {
+            continue;
+        }
+        // Format: "01:00.0 VGA compatible controller [0300]: NVIDIA Corporation AD107M [GeForce RTX 4060 Max-Q / Mobile] [10de:28a0] (rev a1)"
+        let desc = line
+            .split_once("]: ")
+            .map(|(_, rest)| rest)
+            .or_else(|| line.split_once(": ").map(|(_, rest)| rest))
+            .unwrap_or(line)
+            .trim();
+
+        let (mut ven, mut dev) = (None, None);
+        if let Some(pos) = desc.rfind('[') {
+            if let Some(end) = desc[pos..].find(']') {
+                let bracket = &desc[pos + 1..pos + end];
+                if let Some((v, d)) = bracket.split_once(':') {
+                    if v.len() == 4
+                        && d.len() == 4
+                        && v.chars().all(|c| c.is_ascii_hexdigit())
+                        && d.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        ven = Some(v.to_ascii_uppercase());
+                        dev = Some(d.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+
+        // Clean trailing revision & PCI ID bracket
+        let mut clean_name = desc.to_string();
+        if let Some(rev_pos) = clean_name.rfind(" (rev ") {
+            clean_name.truncate(rev_pos);
+        }
+        if let Some(id_pos) = clean_name.rfind(" [") {
+            let tail = &clean_name[id_pos + 2..];
+            if let Some(end) = tail.find(']') {
+                let inside = &tail[..end];
+                if inside.len() == 9 && inside.as_bytes()[4] == b':' {
+                    clean_name.truncate(id_pos);
+                }
+            }
+        }
+        let clean_name = clean_name.trim().to_string();
+        if !clean_name.is_empty() && !is_virtual_display_adapter(&clean_name) {
+            results.push((ven, dev, clean_name));
+        }
+    }
+    results
+}
+
+#[cfg(target_os = "linux")]
+fn detect_os_name() -> Option<String> {
+    let raw = std::fs::read_to_string("/etc/os-release").ok()?;
+    parse_os_release(&raw)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_os_name() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn is_executable_in_path(bin: &str) -> bool {
+    let candidates = [format!("/usr/bin/{bin}"), format!("/usr/local/bin/{bin}")];
+    if candidates.iter().any(|p| std::path::Path::new(p).is_file()) {
+        return true;
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_diagnostics(os_name: &str, gpus: &[GpuAdapter]) -> Option<LinuxDiagnostics> {
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let xdg = std::env::var("XDG_SESSION_TYPE").ok();
+    let display = std::env::var("DISPLAY").ok();
+    let session_type =
+        detect_session_type_from_env(wayland.as_deref(), xdg.as_deref(), display.as_deref());
+
+    let gamemode_available = is_executable_in_path("gamemoderun");
+    let cpu_governor =
+        std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    let vm_max_map_count = std::fs::read_to_string("/proc/sys/vm/max_map_count")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let has_igpu = gpus.iter().any(|g| g.is_integrated);
+    let discrete = gpus.iter().find(|g| !g.is_integrated && g.vendor != GpuVendor::Unknown);
+    let is_hybrid_gpu = has_igpu && discrete.is_some();
+    let discrete_gpu_vendor = discrete.map(|g| g.vendor);
+
+    Some(LinuxDiagnostics {
+        distro_name: os_name.to_string(),
+        session_type,
+        gamemode_available,
+        cpu_governor,
+        vm_max_map_count,
+        is_hybrid_gpu,
+        discrete_gpu_vendor,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_linux_diagnostics(_os_name: &str, _gpus: &[GpuAdapter]) -> Option<LinuxDiagnostics> {
+    None
 }
 
 #[cfg(windows)]
@@ -493,7 +720,28 @@ fn detect_is_laptop() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn detect_is_laptop() -> bool {
+    if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+            if name.starts_with("BAT") {
+                return true;
+            }
+        }
+    }
+    if let Ok(chassis) = std::fs::read_to_string("/sys/class/dmi/id/chassis_type") {
+        if let Ok(code) = chassis.trim().parse::<u32>() {
+            // SMBIOS chassis types for Portable / Laptop / Notebook / Sub-notebook / Convertible
+            if matches!(code, 8 | 9 | 10 | 11 | 14 | 30 | 31 | 32) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn detect_is_laptop() -> bool {
     false
 }
@@ -671,7 +919,138 @@ fn detect_gpu_adapters() -> Vec<GpuAdapter> {
     adapters
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn detect_gpu_adapters() -> Vec<GpuAdapter> {
+    let lspci_entries = std::process::Command::new("lspci")
+        .arg("-nn")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_lspci_gpus(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+
+    let mut adapters: Vec<GpuAdapter> = Vec::new();
+    let mut seen: Vec<(Option<String>, Option<String>, String)> = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let Some(suffix) = fname.strip_prefix("card") else {
+                continue;
+            };
+            if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let dev_dir = entry.path().join("device");
+            let ven_id = std::fs::read_to_string(dev_dir.join("vendor"))
+                .ok()
+                .and_then(|s| parse_sysfs_hex_id(&s));
+            let dev_id = std::fs::read_to_string(dev_dir.join("device"))
+                .ok()
+                .and_then(|s| parse_sysfs_hex_id(&s));
+
+            let vram_mb = std::fs::read_to_string(dev_dir.join("mem_info_vram_total"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|b| b / (1024 * 1024))
+                .unwrap_or(0);
+
+            let matched_name = lspci_entries
+                .iter()
+                .find(|(v, d, _)| v == &ven_id && d == &dev_id && v.is_some())
+                .map(|(_, _, n)| n.clone());
+
+            let vendor = ven_id
+                .as_deref()
+                .map(GpuVendor::from_pci_vendor_id)
+                .filter(|v| *v != GpuVendor::Unknown)
+                .or_else(|| matched_name.as_deref().map(GpuVendor::from_model_name))
+                .unwrap_or(GpuVendor::Unknown);
+
+            let name = matched_name.unwrap_or_else(|| match (vendor, &dev_id) {
+                (GpuVendor::Unknown, Some(d)) => format!("GPU ({})", d),
+                (GpuVendor::Unknown, None) => "Generic Display Adapter".into(),
+                (v, Some(d)) => format!("{} GPU [{}]", v.label(), d),
+                (v, None) => format!("{} GPU", v.label()),
+            });
+
+            if is_virtual_display_adapter(&name) {
+                continue;
+            }
+
+            let dedup_key = (ven_id.clone(), dev_id.clone(), name.to_ascii_lowercase());
+            if seen.contains(&dedup_key) {
+                continue;
+            }
+            seen.push(dedup_key);
+
+            let is_integrated = is_likely_integrated_gpu(vendor, &name, vram_mb);
+            adapters.push(GpuAdapter {
+                name,
+                vendor,
+                vram_mb,
+                driver_version: String::new(),
+                driver_date: String::new(),
+                pci_vendor_id: ven_id,
+                pci_device_id: dev_id,
+                is_integrated,
+            });
+        }
+    }
+
+    // Fallback: populate from lspci if sysfs yielded nothing
+    if adapters.is_empty() {
+        for (ven_id, dev_id, name) in lspci_entries {
+            let vendor = ven_id
+                .as_deref()
+                .map(GpuVendor::from_pci_vendor_id)
+                .filter(|v| *v != GpuVendor::Unknown)
+                .unwrap_or_else(|| GpuVendor::from_model_name(&name));
+            let is_integrated = is_likely_integrated_gpu(vendor, &name, 0);
+            adapters.push(GpuAdapter {
+                name,
+                vendor,
+                vram_mb: 0,
+                driver_version: String::new(),
+                driver_date: String::new(),
+                pci_vendor_id: ven_id,
+                pci_device_id: dev_id,
+                is_integrated,
+            });
+        }
+    }
+
+    // Order discrete GPUs first, then by VRAM desc.
+    adapters.sort_by(|a, b| {
+        let rank = |g: &GpuAdapter| -> u8 {
+            match (g.vendor, g.is_integrated) {
+                (GpuVendor::Nvidia, _) => 4,
+                (GpuVendor::Amd, false) => 3,
+                (GpuVendor::Intel, false) => 2,
+                (GpuVendor::Amd, true) | (GpuVendor::Intel, true) => 1,
+                (GpuVendor::Unknown, _) => 0,
+            }
+        };
+        rank(b).cmp(&rank(a)).then(b.vram_mb.cmp(&a.vram_mb))
+    });
+
+    if adapters.is_empty() {
+        adapters.push(GpuAdapter {
+            name: "Generic Display Adapter".into(),
+            vendor: GpuVendor::Unknown,
+            vram_mb: 0,
+            driver_version: String::new(),
+            driver_date: String::new(),
+            pci_vendor_id: None,
+            pci_device_id: None,
+            is_integrated: false,
+        });
+    }
+
+    adapters
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn detect_gpu_adapters() -> Vec<GpuAdapter> {
     vec![GpuAdapter {
         name: "Generic Display Adapter".into(),
@@ -817,14 +1196,52 @@ mod tests {
     fn builds_clean_device_name_and_clamps_length() {
         assert_eq!(build_device_name(Some("DESKTOP-MAIN"), false), "DESKTOP-MAIN (Desktop)");
         assert_eq!(build_device_name(Some("LAPTOP-VLA"), true), "LAPTOP-VLA (Laptop)");
-        assert_eq!(build_device_name(Some("  "), true), "Laptop Windows (Laptop)");
-        assert_eq!(build_device_name(None, false), "PC Windows (Desktop)");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(build_device_name(Some("  "), true), "Laptop Linux (Laptop)");
+            assert_eq!(build_device_name(None, false), "PC Linux (Desktop)");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(build_device_name(Some("  "), true), "Laptop Windows (Laptop)");
+            assert_eq!(build_device_name(None, false), "PC Windows (Desktop)");
+        }
         assert_eq!(build_device_name(Some("MYBOX (Laptop)"), true), "MYBOX (Laptop)");
         assert_eq!(build_device_name(Some("BAD\nHOST\t01"), false), "BAD HOST 01 (Desktop)");
         let long_host = "A".repeat(120);
         let built = build_device_name(Some(&long_host), false);
         assert!(built.len() <= 80);
         assert!(built.ends_with(" (Desktop)"));
+    }
+
+    #[test]
+    fn parses_linux_os_release_session_and_lspci_output() {
+        let os_rel = "NAME=\"CachyOS Linux\"\nPRETTY_NAME=\"CachyOS Linux\"\nID=cachyos\n";
+        assert_eq!(parse_os_release(os_rel).as_deref(), Some("CachyOS Linux"));
+
+        let ubuntu = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\n";
+        assert_eq!(parse_os_release(ubuntu).as_deref(), Some("Ubuntu 24.04"));
+
+        assert_eq!(detect_session_type_from_env(Some("wayland-0"), Some("x11"), Some(":0")), "Wayland");
+        assert_eq!(detect_session_type_from_env(None, Some("x11"), Some(":0")), "X11");
+        assert_eq!(detect_session_type_from_env(None, None, Some(":0")), "X11");
+        assert_eq!(detect_session_type_from_env(None, None, None), "Unknown");
+
+        assert_eq!(parse_sysfs_hex_id("0x10de\n").as_deref(), Some("10DE"));
+        assert_eq!(parse_sysfs_hex_id("0x1002").as_deref(), Some("1002"));
+        assert_eq!(parse_sysfs_hex_id("bad"), None);
+
+        let lspci = "\
+00:02.0 VGA compatible controller [0300]: Intel Corporation Alder Lake-P [UHD Graphics] [8086:46a6] (rev 0c)\n\
+01:00.0 3D controller [0302]: NVIDIA Corporation AD107M [GeForce RTX 4060 Max-Q / Mobile] [10de:28a0] (rev a1)\n\
+04:00.0 Network controller [0280]: Intel Corporation Wi-Fi 6 AX201 [8086:51f0] (rev 01)\n";
+        let gpus = parse_lspci_gpus(lspci);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].0.as_deref(), Some("8086"));
+        assert_eq!(gpus[0].1.as_deref(), Some("46A6"));
+        assert_eq!(gpus[1].0.as_deref(), Some("10DE"));
+        assert_eq!(gpus[1].1.as_deref(), Some("28A0"));
+        assert!(gpus[1].2.contains("RTX 4060"));
     }
 
     #[test]

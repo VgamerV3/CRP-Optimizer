@@ -4,6 +4,27 @@ use crate::system::{GpuVendor, SystemInfo};
 use crate::tweaks::ops::c_drive_free_gb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetOs {
+    WindowsOnly,
+    LinuxOnly,
+    CrossPlatform,
+}
+
+impl TargetOs {
+    pub fn matches_os(self, is_windows: bool, is_linux: bool) -> bool {
+        match self {
+            TargetOs::WindowsOnly => is_windows,
+            TargetOs::LinuxOnly => is_linux,
+            TargetOs::CrossPlatform => true,
+        }
+    }
+
+    pub fn matches_current_os(self) -> bool {
+        self.matches_os(cfg!(windows), cfg!(target_os = "linux"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TweakCategory {
     MemoryAndStorage,
     GraphicsAndGaming,
@@ -12,6 +33,7 @@ pub enum TweakCategory {
     PrivacyAndTracking,
     ServicesAndSystem,
     Nvidia,
+    Linux,
 }
 
 impl TweakCategory {
@@ -25,6 +47,16 @@ impl TweakCategory {
         TweakCategory::Nvidia,
     ];
 
+    pub const LINUX_ALL: &'static [TweakCategory] = &[TweakCategory::Linux];
+
+    pub fn for_current_os() -> &'static [TweakCategory] {
+        if cfg!(target_os = "linux") {
+            Self::LINUX_ALL
+        } else {
+            Self::ALL
+        }
+    }
+
     pub fn label_ro(&self) -> &'static str {
         match self {
             TweakCategory::GraphicsAndGaming => "Grafica si Gaming",
@@ -34,6 +66,7 @@ impl TweakCategory {
             TweakCategory::PrivacyAndTracking => "Confidentialitate",
             TweakCategory::ServicesAndSystem => "Servicii si Sistem",
             TweakCategory::Nvidia => "NVIDIA",
+            TweakCategory::Linux => "Linux si GPU",
         }
     }
 }
@@ -64,6 +97,7 @@ pub struct TweakDef {
     pub risk: RiskLevel,
     pub recommended: bool,
     pub warning_ro: Option<&'static str>,
+    pub target_os: TargetOs,
 }
 
 /// Calculates an adaptive C:\pagefile.sys (initial_mb, max_mb) sizing from host RAM
@@ -98,6 +132,61 @@ impl TweakDef {
     /// Checks if this tweak is applicable to the detected machine hardware.
     pub fn applicability(&self, sys: &SystemInfo) -> (bool, Option<&'static str>) {
         match self.id {
+            "defender_minecraft_exclusions" => (
+                false,
+                Some("Dezactivat din motive de securitate (disponibil doar pentru revenirea backup-urilor vechi)."),
+            ),
+            "linux_gamemoderun_wrapper" => {
+                let avail = sys
+                    .linux_diag
+                    .as_ref()
+                    .map(|d| d.gamemode_available)
+                    .unwrap_or(false);
+                if avail {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some("Pachetul Feral GameMode (gamemoderun) nu este instalat. Instalează 'gamemode' din managerul de pachete (pacman / apt / dnf)."),
+                    )
+                }
+            }
+            "linux_prime_offload" => {
+                let vendor = sys
+                    .linux_diag
+                    .as_ref()
+                    .and_then(|d| d.discrete_gpu_vendor)
+                    .or_else(|| {
+                        if matches!(sys.gpu_vendor, GpuVendor::Nvidia | GpuVendor::Amd) {
+                            Some(sys.gpu_vendor)
+                        } else {
+                            None
+                        }
+                    });
+                if vendor.is_some() {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some("Disponibil pentru sisteme Linux cu GPU dedicat NVIDIA sau AMD."),
+                    )
+                }
+            }
+            "linux_xwayland_stability" | "linux_native_wayland" => {
+                let is_wayland = sys
+                    .linux_diag
+                    .as_ref()
+                    .map(|d| d.session_type.eq_ignore_ascii_case("wayland"))
+                    .unwrap_or(false);
+                if is_wayland {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some("Disponibil doar în sesiunile grafice Wayland (sesiunea curentă este X11)."),
+                    )
+                }
+            }
             "disable_nvidia_telemetry" | "enhance_nvidia_privacy" => {
                 if sys.gpu_vendor == GpuVendor::Nvidia {
                     (true, None)
@@ -133,7 +222,7 @@ impl TweakDef {
     }
 }
 
-pub fn all_tweaks() -> Vec<TweakDef> {
+pub fn all_tweaks_unfiltered() -> Vec<TweakDef> {
     vec![
         // --- Memory & Storage ---
         TweakDef {
@@ -144,6 +233,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "modern_memory_mgmt",
@@ -153,6 +243,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "fixed_pagefile_4gb",
@@ -162,6 +253,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Moderate,
             recommended: true,
             warning_ro: Some("Moderat: necesită repornire PC. Dimensiunea este calculată automat și limitată la cel mult 25% din spațiul liber de pe C:. Complet reversibil la valorile originale."),
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "storage_memory_opt",
@@ -171,6 +263,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
 
         // --- Graphics & Gaming ---
@@ -182,6 +275,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "optimize_graphics_latency",
@@ -191,6 +285,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "java_fullscreen_bypass",
@@ -200,6 +295,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_gamebar_presence_writer",
@@ -209,15 +305,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
-        },
-        TweakDef {
-            id: "defender_minecraft_exclusions",
-            name_ro: "Excluderi Windows Defender pentru Minecraft și Java 25",
-            description_ro: "Adaugă excluderi reversibile în Windows Defender pentru .minecraft, folderul Temurin Java 25 și javaw.exe și limitează ScanAvgCPULoadFactor la 20% pentru a elimina scanările în timp real în timpul încărcării resurselor.",
-            category: TweakCategory::GraphicsAndGaming,
-            risk: RiskLevel::Moderate,
-            recommended: true,
-            warning_ro: Some("Moderat: exclude strict folderul .minecraft și Java 25 gestionat de CRP-Optimizer. Complet reversibil cu un click."),
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "optimize_msi_interrupts",
@@ -227,6 +315,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Caution,
             recommended: false,
             warning_ro: Some("Atentie: necesita repornire PC. Pe sisteme foarte vechi cu drivere neactualizate poate necesita revenire la setarile originale."),
+            target_os: TargetOs::WindowsOnly,
         },
 
         // --- Network & Latency ---
@@ -238,6 +327,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "optimize_wifi_nic_power_latency",
@@ -247,6 +337,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "optimize_tcp_stack_autotuning",
@@ -256,6 +347,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "optimize_smb",
@@ -265,6 +357,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_dynamic_interrupt_steering",
@@ -274,6 +367,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Moderate,
             recommended: false,
             warning_ro: Some("Moderat: poate creste foarte usor utilizarea CPU pe conexiuni Gigabit la descarcari masive."),
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "maximize_nic_buffers",
@@ -283,6 +377,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
 
         // --- Visuals & UI ---
@@ -294,6 +389,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_transparency",
@@ -303,6 +399,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_lock_screen_blur",
@@ -312,6 +409,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "optimize_explorer",
@@ -321,6 +419,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_shortcut_suffix",
@@ -330,6 +429,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "optimize_jpeg_wallpaper",
@@ -339,6 +439,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_live_tiles",
@@ -348,6 +449,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_my_people",
@@ -357,6 +459,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_widgets_news",
@@ -366,6 +469,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_focus_assist",
@@ -375,6 +479,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_sticky_keys",
@@ -384,6 +489,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_ease_of_access",
@@ -393,6 +499,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_action_center",
@@ -402,6 +509,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Caution,
             recommended: false,
             warning_ro: Some("Atentie: ascunde centrul de notificari si butoanele rapide din bara de jos pana la revenire."),
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_notifications",
@@ -411,6 +519,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Moderate,
             recommended: false,
             warning_ro: Some("Moderat: nu vei mai primi notificari desktop de la aplicatii Windows cat timp este activ."),
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_touch_settings",
@@ -420,6 +529,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
 
         // --- Privacy & Tracking ---
@@ -431,6 +541,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "reduce_device_tracking",
@@ -440,6 +551,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "unlock_eu_privacy_mode",
@@ -449,6 +561,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
 
         // --- Services & System ---
@@ -460,6 +573,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_fax",
@@ -469,6 +583,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_print_spooler",
@@ -478,6 +593,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Caution,
             recommended: false,
             warning_ro: Some("Atentie: imprimantele fizice si Microsoft Print to PDF nu vor functiona cat timp aceasta optiune este activa."),
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_homegroup",
@@ -487,6 +603,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_mobility_center",
@@ -496,6 +613,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: false,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_onedrive",
@@ -505,6 +623,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Moderate,
             recommended: false,
             warning_ro: Some("Moderat: sincronizarea automata OneDrive va fi oprita pana la revenire. Fisierele tale raman intacte."),
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "optimize_browser_background",
@@ -514,6 +633,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_background_uwp_apps",
@@ -523,6 +643,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "disable_auto_updates",
@@ -532,6 +653,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Caution,
             recommended: false,
             warning_ro: Some("Atentie: actualizarile de securitate Windows nu se vor mai instala automat. Recomandam sa revii din cand in cand pentru update-uri de securitate."),
+            target_os: TargetOs::WindowsOnly,
         },
 
         // --- NVIDIA ---
@@ -543,6 +665,7 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
         },
         TweakDef {
             id: "enhance_nvidia_privacy",
@@ -552,6 +675,70 @@ pub fn all_tweaks() -> Vec<TweakDef> {
             risk: RiskLevel::Safe,
             recommended: true,
             warning_ro: None,
+            target_os: TargetOs::WindowsOnly,
+        },
+
+        // --- Linux (zero-root, user-space, fully reversible) ---
+        TweakDef {
+            id: "linux_gamemoderun_wrapper",
+            name_ro: "Wrapper Feral GameMode (gamemoderun) per-instanță",
+            description_ro: "Activează lansarea instanței 'crpoptimizer' prin Feral gamemoderun (CPU governor, I/O și prioritate optimizate fără privilegii root). Detectat automat.",
+            category: TweakCategory::Linux,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+            target_os: TargetOs::LinuxOnly,
+        },
+        TweakDef {
+            id: "linux_prime_offload",
+            name_ro: "PRIME Offload pe GPU dedicat (NVIDIA / AMD)",
+            description_ro: "Forțează randarea Minecraft pe placa video dedicată per-instanță (__NV_PRIME_RENDER_OFFLOAD=1 / __GLX_VENDOR_LIBRARY_NAME=nvidia / __VK_LAYER_NV_optimus=NVIDIA_only pentru NVIDIA sau DRI_PRIME=1 pentru AMD).",
+            category: TweakCategory::Linux,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+            target_os: TargetOs::LinuxOnly,
+        },
+        TweakDef {
+            id: "linux_shader_cache_threaded_gl",
+            name_ro: "Cache shader persistent și Threaded OpenGL",
+            description_ro: "Activează optimizări multi-thread OpenGL și cache persistent de shadere per-instanță (__GL_THREADED_OPTIMIZATIONS=1 + ~/.cache/CRP-Optimizer/glcache pe NVIDIA; mesa_glthread=true + MESA_SHADER_CACHE_MAX_SIZE=4G pe AMD/Intel Mesa).",
+            category: TweakCategory::Linux,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+            target_os: TargetOs::LinuxOnly,
+        },
+        TweakDef {
+            id: "linux_xwayland_stability",
+            name_ro: "Stabilitate XWayland implicită (recomandat pentru LWJGL 3)",
+            description_ro: "Rulează Minecraft prin XWayland (unset WAYLAND_DISPLAY / XDG_SESSION_TYPE=x11) pentru compatibilitate maximă cu LWJGL 3, cursor capture și fullscreen pe Wayland.",
+            category: TweakCategory::Linux,
+            risk: RiskLevel::Safe,
+            recommended: true,
+            warning_ro: None,
+            target_os: TargetOs::LinuxOnly,
+        },
+        TweakDef {
+            id: "linux_native_wayland",
+            name_ro: "Mod nativ Wayland (opțional / experimental)",
+            description_ro: "Încearcă rularea Minecraft nativ pe Wayland (XDG_SESSION_TYPE=wayland). Dezactivează opțiunea XWayland implicită dacă vrei scaling fracțional nativ.",
+            category: TweakCategory::Linux,
+            risk: RiskLevel::Moderate,
+            recommended: false,
+            warning_ro: Some("Opțional: unele versiuni GLFW/LWJGL pot avea probleme cu captura mouse-ului pe Wayland nativ. Revenire cu 1 click."),
+            target_os: TargetOs::LinuxOnly,
         },
     ]
+}
+
+pub fn tweaks_for_os(is_windows: bool, is_linux: bool) -> Vec<TweakDef> {
+    all_tweaks_unfiltered()
+        .into_iter()
+        .filter(|t| t.target_os.matches_os(is_windows, is_linux))
+        .collect()
+}
+
+pub fn all_tweaks() -> Vec<TweakDef> {
+    tweaks_for_os(cfg!(windows), cfg!(target_os = "linux"))
 }

@@ -15,13 +15,39 @@ pub const RELEASES_LATEST_URL: &str =
 pub const RELEASES_FALLBACK_HTML_URL: &str =
     "https://github.com/VgamerV3/CRP-Optimizer/releases/latest";
 pub const EXPECTED_INSTALLER_ASSET: &str = "CRP-Optimizer-Setup-windows-x64.exe";
+pub const EXPECTED_LINUX_APPIMAGE_ASSET: &str = "CRP-Optimizer-linux-x64.AppImage";
+pub const EXPECTED_LINUX_DEB_ASSET: &str = "CRP-Optimizer-linux-x64.deb";
+pub const EXPECTED_LINUX_TARBALL_ASSET: &str = "CRP-Optimizer-linux-x64.tar.gz";
 pub const EXPECTED_SUMS_ASSET: &str = "SHA256SUMS.txt";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinuxInstallKind {
+    AppImage(PathBuf),
+    Deb,
+    Tarball,
+}
+
+pub fn detect_linux_install_kind() -> LinuxInstallKind {
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        let path = PathBuf::from(appimage);
+        if path.is_file() {
+            return LinuxInstallKind::AppImage(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let s = exe.to_string_lossy();
+        if s.starts_with("/usr/bin/") || s.starts_with("/usr/local/bin/") {
+            return LinuxInstallKind::Deb;
+        }
+    }
+    LinuxInstallKind::Tarball
+}
 
 #[derive(Debug, Error)]
 pub enum UpdateError {
     #[error("Nu s-a putut verifica ultima versiune pe GitHub.")]
     Network,
-    #[error("Release-ul găsit nu conține installer-ul Windows x64 sau fișierul SHA256SUMS.txt.")]
+    #[error("Release-ul găsit nu conține pachetul pentru sistemul tău de operare sau fișierul SHA256SUMS.txt.")]
     MissingAssets,
     #[error("Verificarea SHA-256 a actualizării a eșuat. Actualizarea a fost anulată.")]
     ChecksumMismatch,
@@ -33,6 +59,7 @@ pub enum UpdateError {
 pub struct UpdateInfo {
     pub latest_version: String,
     pub release_url: String,
+    pub asset_name: String,
     pub installer_download_url: String,
     pub sums_download_url: String,
     pub notes: String,
@@ -102,10 +129,36 @@ pub fn check_for_updates() -> Result<Option<UpdateInfo>, UpdateError> {
         return Ok(None);
     }
 
-    let installer_asset = release
-        .assets
+    let preferred_assets: &[&str] = if cfg!(target_os = "linux") {
+        match detect_linux_install_kind() {
+            LinuxInstallKind::AppImage(_) => &[
+                EXPECTED_LINUX_APPIMAGE_ASSET,
+                EXPECTED_LINUX_TARBALL_ASSET,
+                EXPECTED_LINUX_DEB_ASSET,
+            ],
+            LinuxInstallKind::Deb => &[
+                EXPECTED_LINUX_DEB_ASSET,
+                EXPECTED_LINUX_APPIMAGE_ASSET,
+                EXPECTED_LINUX_TARBALL_ASSET,
+            ],
+            LinuxInstallKind::Tarball => &[
+                EXPECTED_LINUX_TARBALL_ASSET,
+                EXPECTED_LINUX_APPIMAGE_ASSET,
+                EXPECTED_LINUX_DEB_ASSET,
+            ],
+        }
+    } else {
+        &[EXPECTED_INSTALLER_ASSET]
+    };
+
+    let installer_asset = preferred_assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(EXPECTED_INSTALLER_ASSET))
+        .find_map(|wanted| {
+            release
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(wanted))
+        })
         .ok_or(UpdateError::MissingAssets)?;
     let sums_asset = release
         .assets
@@ -128,14 +181,30 @@ pub fn check_for_updates() -> Result<Option<UpdateInfo>, UpdateError> {
     Ok(Some(UpdateInfo {
         latest_version: release.tag_name,
         release_url: safe_release_url,
+        asset_name: installer_asset.name.clone(),
         installer_download_url: installer_asset.browser_download_url.clone(),
         sums_download_url: sums_asset.browser_download_url.clone(),
         notes: release.body,
     }))
 }
 
-/// Downloads the verified Inno Setup installer and SHA256SUMS.txt over HTTPS,
-/// verifies the SHA-256 checksum strictly, and stages it inside the local cache.
+fn validate_asset_magic(asset_name: &str, bytes: &[u8]) -> bool {
+    let lower = asset_name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        bytes.len() >= 2 && &bytes[..2] == b"MZ"
+    } else if lower.ends_with(".appimage") {
+        bytes.len() >= 4 && &bytes[..4] == b"\x7fELF"
+    } else if lower.ends_with(".deb") {
+        bytes.len() >= 8 && &bytes[..8] == b"!<arch>\n"
+    } else if lower.ends_with(".tar.gz") {
+        bytes.len() >= 2 && &bytes[..2] == b"\x1f\x8b"
+    } else {
+        false
+    }
+}
+
+/// Downloads the verified release asset (`.exe` on Windows; `.AppImage`/`.deb`/`.tar.gz` on Linux)
+/// and `SHA256SUMS.txt` over HTTPS, verifies SHA-256 strictly, and stages it inside the local cache.
 pub fn download_verify_and_stage_update(
     info: &UpdateInfo,
     paths: &AppPaths,
@@ -145,6 +214,14 @@ pub fn download_verify_and_stage_update(
     {
         return Err(UpdateError::Network);
     }
+
+    let safe_asset_name = match info.asset_name.as_str() {
+        EXPECTED_INSTALLER_ASSET
+        | EXPECTED_LINUX_APPIMAGE_ASSET
+        | EXPECTED_LINUX_DEB_ASSET
+        | EXPECTED_LINUX_TARBALL_ASSET => info.asset_name.as_str(),
+        _ => return Err(UpdateError::MissingAssets),
+    };
 
     let client =
         build_strict_client(DOWNLOAD_ALLOWED_HOSTS, 180).map_err(|_| UpdateError::Network)?;
@@ -158,8 +235,8 @@ pub fn download_verify_and_stage_update(
     }
     let sums_text = sums_resp.text().map_err(|_| UpdateError::Network)?;
 
-    let expected_hash = parse_sha256sums_for(&sums_text, EXPECTED_INSTALLER_ASSET)
-        .ok_or(UpdateError::ChecksumMismatch)?;
+    let expected_hash =
+        parse_sha256sums_for(&sums_text, safe_asset_name).ok_or(UpdateError::ChecksumMismatch)?;
 
     let installer_resp = client
         .get(&info.installer_download_url)
@@ -172,15 +249,13 @@ pub fn download_verify_and_stage_update(
 
     verify_sha256_bytes(&installer_bytes, &expected_hash)
         .map_err(|_| UpdateError::ChecksumMismatch)?;
-    if installer_bytes.len() < 2 || &installer_bytes[..2] != b"MZ" {
+    if !validate_asset_magic(safe_asset_name, &installer_bytes) {
         return Err(UpdateError::ChecksumMismatch);
     }
 
     fs::create_dir_all(&paths.cache_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
-    let staged_installer = paths.cache_dir.join(EXPECTED_INSTALLER_ASSET);
-    let part_installer = paths
-        .cache_dir
-        .join(format!("{}.part", EXPECTED_INSTALLER_ASSET));
+    let staged_installer = paths.cache_dir.join(safe_asset_name);
+    let part_installer = paths.cache_dir.join(format!("{}.part", safe_asset_name));
     if let Err(e) = fs::write(&part_installer, &installer_bytes) {
         let _ = fs::remove_file(&part_installer);
         return Err(UpdateError::Io(e.to_string()));
@@ -193,7 +268,52 @@ pub fn download_verify_and_stage_update(
         return Err(UpdateError::Io(e.to_string()));
     }
 
+    #[cfg(unix)]
+    if safe_asset_name.ends_with(".AppImage") {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&staged_installer, fs::Permissions::from_mode(0o755));
+    }
+
     Ok(staged_installer)
+}
+
+/// Atomically replaces the currently running Linux AppImage with a SHA-256 verified staged file.
+#[cfg(target_os = "linux")]
+pub fn apply_appimage_atomic_update(
+    staged_path: &Path,
+    target_appimage: &Path,
+) -> Result<(), UpdateError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = target_appimage
+        .parent()
+        .ok_or_else(|| UpdateError::Io("Cale AppImage invalida.".into()))?;
+    let file_name = target_appimage
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| UpdateError::Io("Nume fisier AppImage invalid.".into()))?;
+    let tmp_next = parent.join(format!("{}.crp.new", file_name));
+
+    fs::copy(staged_path, &tmp_next).map_err(|e| UpdateError::Io(e.to_string()))?;
+    if let Err(e) = fs::set_permissions(&tmp_next, fs::Permissions::from_mode(0o755)) {
+        let _ = fs::remove_file(&tmp_next);
+        return Err(UpdateError::Io(e.to_string()));
+    }
+    if let Err(e) = fs::rename(&tmp_next, target_appimage) {
+        let _ = fs::remove_file(&tmp_next);
+        return Err(UpdateError::Io(e.to_string()));
+    }
+    let _ = fs::remove_file(staged_path);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn apply_appimage_atomic_update(
+    _staged_path: &Path,
+    _target_appimage: &Path,
+) -> Result<(), UpdateError> {
+    Err(UpdateError::Io("Actualizarea AppImage este disponibila doar pe Linux.".into()))
 }
 
 #[cfg(windows)]
@@ -266,5 +386,49 @@ mod tests {
         assert!(is_newer_version("1.0.0", "v1.1.0"));
         assert!(!is_newer_version("1.0.0", "v1.0.0"));
         assert!(!is_newer_version("1.2.0", "v1.1.9"));
+    }
+
+    #[test]
+    fn validates_magic_headers_for_windows_and_linux_assets() {
+        assert!(validate_asset_magic(EXPECTED_INSTALLER_ASSET, b"MZ\x90\x00"));
+        assert!(validate_asset_magic(EXPECTED_LINUX_APPIMAGE_ASSET, b"\x7fELF\x02\x01"));
+        assert!(validate_asset_magic(EXPECTED_LINUX_DEB_ASSET, b"!<arch>\ndebian-binary"));
+        assert!(validate_asset_magic(EXPECTED_LINUX_TARBALL_ASSET, b"\x1f\x8b\x08\x00"));
+        assert!(!validate_asset_magic(EXPECTED_LINUX_APPIMAGE_ASSET, b"MZ\x90\x00"));
+        assert!(!validate_asset_magic(EXPECTED_INSTALLER_ASSET, b"not-an-exe"));
+    }
+
+    #[test]
+    fn parses_unified_sha256sums_for_all_linux_and_windows_assets() {
+        let h1 = "1".repeat(64);
+        let h2 = "2".repeat(64);
+        let h3 = "3".repeat(64);
+        let h4 = "4".repeat(64);
+        let sums = format!(
+            "{h1}  {EXPECTED_INSTALLER_ASSET}\n\
+             {h2}  {EXPECTED_LINUX_APPIMAGE_ASSET}\n\
+             {h3}  {EXPECTED_LINUX_DEB_ASSET}\n\
+             {h4}  {EXPECTED_LINUX_TARBALL_ASSET}\n"
+        );
+        assert_eq!(parse_sha256sums_for(&sums, EXPECTED_INSTALLER_ASSET), Some(h1));
+        assert_eq!(parse_sha256sums_for(&sums, EXPECTED_LINUX_APPIMAGE_ASSET), Some(h2));
+        assert_eq!(parse_sha256sums_for(&sums, EXPECTED_LINUX_DEB_ASSET), Some(h3));
+        assert_eq!(parse_sha256sums_for(&sums, EXPECTED_LINUX_TARBALL_ASSET), Some(h4));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_atomic_update_replaces_file_with_0755() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged.AppImage");
+        let target = dir.path().join("CRP-Optimizer.AppImage");
+        fs::write(&target, b"\x7fELFold").unwrap();
+        fs::write(&staged, b"\x7fELFnew").unwrap();
+        apply_appimage_atomic_update(&staged, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"\x7fELFnew");
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        assert!(!staged.exists());
     }
 }

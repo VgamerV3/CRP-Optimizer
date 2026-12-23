@@ -1,8 +1,8 @@
 [package]
 name = "crp-optimizer"
-version = "1.0.20"
+version = "1.0.21"
 edition = "2021"
-description = "Safe, reversible Windows 10/11 PC and Minecraft optimizer for Cartier RP"
+description = "Safe, reversible Windows 10/11 and Linux x64 optimizer for Cartier RP"
 authors = ["Cartier RP <dev@cartier-rp.com>"]
 repository = "https://github.com/VgamerV3/CRP-Optimizer"
 license-file = "LICENSE"
@@ -34,6 +34,11 @@ semver = "1"
 thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+flate2 = "1"
+tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

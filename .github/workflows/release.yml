@@ -1,4 +1,4 @@
-name: Release Windows x64
+name: Release Windows & Linux x64
 
 on:
   push:
@@ -31,7 +31,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Build Inno Setup 6 installer and SHA256SUMS
+      - name: Build Inno Setup 6 installer and checksum
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -91,25 +91,192 @@ jobs:
           }
 
           $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
-          "$hash  CRP-Optimizer-Setup-windows-x64.exe" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii -NoNewline
-          "`n" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii -Append -NoNewline
+          "$hash  CRP-Optimizer-Setup-windows-x64.exe" | Out-File -FilePath "dist/SHA256SUMS-windows.txt" -Encoding ascii -NoNewline
+          "`n" | Out-File -FilePath "dist/SHA256SUMS-windows.txt" -Encoding ascii -Append -NoNewline
 
           Get-Item $installer | Select-Object Name, Length
-          Get-Content dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS-windows.txt
 
-      - name: Upload build artifacts
+      - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: CRP-Optimizer-Setup-windows-x64
+          name: crp-optimizer-windows-x64
           path: |
             dist/CRP-Optimizer-Setup-windows-x64.exe
-            dist/SHA256SUMS.txt
+            dist/SHA256SUMS-windows.txt
+
+  build-linux:
+    name: Build Linux x64 (AppImage, .deb, .tar.gz - glibc >= 2.35)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libfontconfig1-dev pkg-config fuse file
+
+      - name: Install Rust stable (x86_64-unknown-linux-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --target x86_64-unknown-linux-gnu
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Package .tar.gz, .deb, and AppImage
+        run: |
+          set -euo pipefail
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+          echo "Packaging Linux version: ${VERSION}"
+
+          BIN="target/x86_64-unknown-linux-gnu/release/crp-optimizer"
+          mkdir -p dist
+
+          cat > dist/crp-optimizer.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=CRP-Optimizer
+          Comment=Safe, reversible Minecraft & Linux optimizer for Cartier RP
+          Exec=crp-optimizer
+          Icon=crp-optimizer
+          Terminal=false
+          Categories=Game;Utility;
+          StartupWMClass=CRP-Optimizer
+          EOF
+
+          # 1. Portable .tar.gz
+          TAR_ROOT="dist/pkg-tar/CRP-Optimizer-linux-x64"
+          mkdir -p "${TAR_ROOT}"
+          cp "${BIN}" "${TAR_ROOT}/crp-optimizer"
+          chmod 0755 "${TAR_ROOT}/crp-optimizer"
+          cp assets/brand-icon-64.png "${TAR_ROOT}/crp-optimizer.png"
+          cp dist/crp-optimizer.desktop "${TAR_ROOT}/crp-optimizer.desktop"
+          cp LICENSE README.md "${TAR_ROOT}/"
+          tar -C dist/pkg-tar -czf dist/CRP-Optimizer-linux-x64.tar.gz CRP-Optimizer-linux-x64
+
+          # 2. Debian / Ubuntu / Mint .deb
+          DEB_ROOT="dist/pkg-deb"
+          mkdir -p "${DEB_ROOT}/DEBIAN" \
+                   "${DEB_ROOT}/usr/bin" \
+                   "${DEB_ROOT}/usr/share/applications" \
+                   "${DEB_ROOT}/usr/share/icons/hicolor/64x64/apps"
+          cp "${BIN}" "${DEB_ROOT}/usr/bin/crp-optimizer"
+          chmod 0755 "${DEB_ROOT}/usr/bin/crp-optimizer"
+          cp dist/crp-optimizer.desktop "${DEB_ROOT}/usr/share/applications/crp-optimizer.desktop"
+          cp assets/brand-icon-64.png "${DEB_ROOT}/usr/share/icons/hicolor/64x64/apps/crp-optimizer.png"
+
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: crp-optimizer
+          Version: ${VERSION}
+          Section: games
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6 (>= 2.35), libx11-6 | libwayland-client0
+          Recommends: gamemode, xdg-desktop-portal
+          Maintainer: Cartier RP <dev@cartier-rp.com>
+          Description: Safe, reversible Minecraft & Linux x64 optimizer for Cartier RP
+           Optimizes Minecraft Fabric 26.3 with Temurin Java 25, native/Flatpak launcher
+           detection, Feral gamemoderun wrapper, hybrid GPU PRIME offload, shader cache,
+           and safe cache cleaning. Zero-root, user-space, fully reversible.
+          EOF
+
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" dist/CRP-Optimizer-linux-x64.deb
+
+          # 3. Portable AppImage (CachyOS / Arch / Fedora / Ubuntu / Debian / Mint)
+          APPDIR="dist/CRP-Optimizer.AppDir"
+          mkdir -p "${APPDIR}/usr/bin" \
+                   "${APPDIR}/usr/share/applications" \
+                   "${APPDIR}/usr/share/icons/hicolor/64x64/apps"
+          cp "${BIN}" "${APPDIR}/usr/bin/crp-optimizer"
+          chmod 0755 "${APPDIR}/usr/bin/crp-optimizer"
+          cp dist/crp-optimizer.desktop "${APPDIR}/crp-optimizer.desktop"
+          cp dist/crp-optimizer.desktop "${APPDIR}/usr/share/applications/crp-optimizer.desktop"
+          cp assets/brand-icon-64.png "${APPDIR}/crp-optimizer.png"
+          cp assets/brand-icon-64.png "${APPDIR}/usr/share/icons/hicolor/64x64/apps/crp-optimizer.png"
+          ln -sf crp-optimizer.png "${APPDIR}/.DirIcon"
+          cat > "${APPDIR}/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "${HERE}/usr/bin/crp-optimizer" "$@"
+          EOF
+          chmod 0755 "${APPDIR}/AppRun"
+
+          curl -fsSL -o dist/appimagetool-x86_64.AppImage \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod 0755 dist/appimagetool-x86_64.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./dist/appimagetool-x86_64.AppImage \
+            "${APPDIR}" dist/CRP-Optimizer-linux-x64.AppImage
+          chmod 0755 dist/CRP-Optimizer-linux-x64.AppImage
+
+          (
+            cd dist
+            sha256sum CRP-Optimizer-linux-x64.AppImage \
+                      CRP-Optimizer-linux-x64.deb \
+                      CRP-Optimizer-linux-x64.tar.gz > SHA256SUMS-linux.txt
+          )
+
+          ls -lh dist/CRP-Optimizer-linux-x64.*
+          cat dist/SHA256SUMS-linux.txt
+
+      - name: Upload Linux build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: crp-optimizer-linux-x64
+          path: |
+            dist/CRP-Optimizer-linux-x64.AppImage
+            dist/CRP-Optimizer-linux-x64.deb
+            dist/CRP-Optimizer-linux-x64.tar.gz
+            dist/SHA256SUMS-linux.txt
+
+  publish-release:
+    name: Publish Unified GitHub Release & SHA256SUMS
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: crp-optimizer-windows-x64
+          path: release-assets
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: crp-optimizer-linux-x64
+          path: release-assets
+
+      - name: Merge unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat SHA256SUMS-windows.txt SHA256SUMS-linux.txt > SHA256SUMS.txt
+          rm -f SHA256SUMS-windows.txt SHA256SUMS-linux.txt
+          ls -lh
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/CRP-Optimizer-Setup-windows-x64.exe
-            dist/SHA256SUMS.txt
+            release-assets/CRP-Optimizer-Setup-windows-x64.exe
+            release-assets/CRP-Optimizer-linux-x64.AppImage
+            release-assets/CRP-Optimizer-linux-x64.deb
+            release-assets/CRP-Optimizer-linux-x64.tar.gz
+            release-assets/SHA256SUMS.txt
           generate_release_notes: true

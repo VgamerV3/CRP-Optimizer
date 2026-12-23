@@ -18,6 +18,7 @@ pub const INTEL_GFX_POWER_PLAN_GUID: &str = "3619c3f2-afb2-4afc-b0e9-e7fef372de3
 pub const PROTECTED_PROCESSES: &[&str] = &[
     "javaw.exe",
     "java.exe",
+    "java",
     "minecraft.exe",
     "explorer.exe",
     "dwm.exe",
@@ -34,6 +35,7 @@ pub const PROTECTED_PROCESSES: &[&str] = &[
     "sihost.exe",
     "taskhostw.exe",
     "crp-optimizer.exe",
+    "crp-optimizer",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +47,14 @@ pub struct CloseCandidate {
 
 impl CloseCandidate {
     pub fn default_list() -> Vec<Self> {
+        if cfg!(target_os = "linux") {
+            // Never expose Windows .exe process lists on Linux.
+            return Vec::new();
+        }
+        Self::windows_default_list()
+    }
+
+    pub fn windows_default_list() -> Vec<Self> {
         vec![
             Self {
                 process_name: "OneDrive.exe".into(),
@@ -184,7 +194,7 @@ pub fn is_protected_process(name: &str) -> bool {
 
 pub fn is_minecraft_java_process(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    lower == "javaw.exe" || lower == "java.exe"
+    lower == "javaw.exe" || lower == "java.exe" || (cfg!(unix) && lower == "java")
 }
 
 /// Identifies low-TDP mobile/budget CPUs where forcing a 1ms system timer interrupt
@@ -240,6 +250,24 @@ impl GameModeController {
         candidates: &[CloseCandidate],
         backup_state: &mut BackupState,
     ) -> GameModeReport {
+        if cfg!(target_os = "linux") {
+            let gm_avail = sys_info
+                .linux_diag
+                .as_ref()
+                .map(|d| d.gamemode_available)
+                .unwrap_or(false);
+            self.active = true;
+            return GameModeReport {
+                active: true,
+                summary_ro: if gm_avail {
+                    "Pe Linux, Feral GameMode (gamemoderun) este disponibil! Activează 'Wrapper Feral GameMode' în tab-ul 2. Optimizări Linux pentru aplicare automată per-instanță fără root.".into()
+                } else {
+                    "Pe Linux, instalează pachetul 'gamemode' (Feral GameMode) din pacman/apt/dnf pentru optimizare CPU/I/O automată la lansarea Minecraft.".into()
+                },
+                ..Default::default()
+            };
+        }
+
         let mut report = GameModeReport::default();
 
         // 1. Capture and switch power plan safely
@@ -382,6 +410,11 @@ impl GameModeController {
     }
 
     pub fn deactivate(&mut self, backup_state: &mut BackupState) -> String {
+        if cfg!(target_os = "linux") {
+            self.active = false;
+            return "Modul informativ Game Mode Linux a fost oprit (wrapper-ul per-instanță rămâne controlat din tab-ul 2. Optimizări Linux).".into();
+        }
+
         // Restore Minecraft process priority, EcoQoS default & clear CPU set pinning
         for pid in self.pinned_mc_pids.drain(..) {
             reset_process_priority_and_affinity(pid);
@@ -964,6 +997,7 @@ mod tests {
             hwid: "a".repeat(64),
             device_name: "TEST-PC (Desktop)".into(),
             is_laptop: false,
+            linux_diag: None,
         }
     }
 
@@ -971,15 +1005,20 @@ mod tests {
     fn protected_process_list_never_allows_killing_minecraft_or_system() {
         assert!(is_protected_process("javaw.exe"));
         assert!(is_protected_process("JAVA.EXE"));
+        assert!(is_protected_process("java"));
         assert!(is_protected_process("explorer.exe"));
         assert!(is_protected_process("csrss.exe"));
         assert!(is_protected_process("dwm.exe"));
+        assert!(is_protected_process("crp-optimizer"));
         assert!(!is_protected_process("OneDrive.exe"));
     }
 
     #[test]
     fn discord_and_steam_are_unchecked_by_default_and_bloat_candidates_exist() {
-        let list = CloseCandidate::default_list();
+        #[cfg(target_os = "linux")]
+        assert!(CloseCandidate::default_list().is_empty());
+
+        let list = CloseCandidate::windows_default_list();
         let discord = list.iter().find(|c| c.process_name == "Discord.exe").unwrap();
         let steam = list.iter().find(|c| c.process_name == "steam.exe").unwrap();
         assert!(!discord.enabled);
