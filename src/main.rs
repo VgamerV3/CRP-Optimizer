@@ -270,7 +270,7 @@ fn run_test_profile_apply_rollback(root: &std::path::Path) -> Result<(), String>
 
     let only_engine: Vec<_> = default_curated_mods()
         .into_iter()
-        .filter(|m| m.slug == "crpengine")
+        .filter(|m| m.slug == "crpoptimizerengine")
         .collect();
     let mod_rep = sync_curated_mods(&mc_dir, &only_engine).map_err(|e| e.to_string())?;
     if !mod_rep.errors.is_empty() {
@@ -288,11 +288,11 @@ fn run_test_profile_apply_rollback(root: &std::path::Path) -> Result<(), String>
     .map_err(|e| e.to_string())?;
     state.save(&paths.backup_state_file).map_err(|e| e.to_string())?;
 
-    if !mc_dir.join("mods/crpengine-1.0.0+mc26.3.jar").is_file() {
-        return Err("crpengine-1.0.0+mc26.3.jar missing after apply".into());
+    if !mc_dir.join("mods/crpoptimizerengine-1.0.1+mc26.3.jar").is_file() {
+        return Err("crpoptimizerengine-1.0.1+mc26.3.jar missing after apply".into());
     }
-    if !mc_dir.join("config/crpengine.json").is_file() {
-        return Err("config/crpengine.json missing after apply".into());
+    if !mc_dir.join("config/crpoptimizerengine.json").is_file() {
+        return Err("config/crpoptimizerengine.json missing after apply".into());
     }
 
     let (receipt, receipt_path) =
@@ -304,8 +304,8 @@ fn run_test_profile_apply_rollback(root: &std::path::Path) -> Result<(), String>
     if restored_options != "renderDistance:12\nkey_key.jump:key.keyboard.space\n" {
         return Err(format!("options.txt mismatch after rollback: {restored_options}"));
     }
-    if mc_dir.join("config/crpengine.json").exists() {
-        return Err("config/crpengine.json still exists after rollback".into());
+    if mc_dir.join("config/crpoptimizerengine.json").exists() {
+        return Err("config/crpoptimizerengine.json still exists after rollback".into());
     }
 
     println!(
