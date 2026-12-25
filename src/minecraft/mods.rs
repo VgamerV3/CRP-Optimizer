@@ -100,8 +100,8 @@ pub fn default_curated_mods() -> Vec<CuratedMod> {
             description_ro: "Motor clean-room oficial Cartier RP (ro.cartierrp.engine): citire ZIP zero-copy, cache SHA-256, atlas streaming, internare modele, compilator shader adaptiv și keepalive Netty.".into(),
             filename: "crpengine-1.0.0+mc26.3.jar".into(),
             download_url: "https://github.com/VgamerV3/crpengine/releases/download/v1.0.0/crpengine-1.0.0+mc26.3.jar".into(),
-            sha256: "2a304bdbf8f944ad2201b8a0cece00c3e35e163d2f4a772c8bc01304bb7998b2".into(),
-            sha512: "5999793d47077f370aa7a08b1d42df5f0b50c29111e889d4b861004426d49023a1cd3da8946479b42c11a203c9146b683bd314b1236e50d07a6ff546a7eae00a".into(),
+            sha256: "8c81a1bb524526e05dbd0cde09abab859fa374757f325286afb5973a83cca932".into(),
+            sha512: "b26a39ee3b702426ea4a495c17b7452851225314631f51858adc09fce234a54cbfd2cd3823bd349b5c45a22b8641986eb4878a14fad2d51ac768b4476a5086cb".into(),
             optional_low_ram: false,
             enabled: true,
         },
@@ -1049,7 +1049,7 @@ mod tests {
         assert_eq!(crp.filename, "crpengine-1.0.0+mc26.3.jar");
         assert_eq!(
             crp.sha256,
-            "2a304bdbf8f944ad2201b8a0cece00c3e35e163d2f4a772c8bc01304bb7998b2"
+            "8c81a1bb524526e05dbd0cde09abab859fa374757f325286afb5973a83cca932"
         );
         let fb = mods.iter().find(|m| m.slug == "fastboot26").unwrap();
         assert_eq!(fb.version_label, "1.0.4");
