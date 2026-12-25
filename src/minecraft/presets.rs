@@ -630,6 +630,35 @@ pub fn build_crppackoptimizer_json_with_options(
     serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".into())
 }
 
+pub fn read_existing_streamer_mode_for_mc_dir(mc_dir: &Path) -> bool {
+    let config_dir = mc_dir.join("config");
+    read_existing_streamer_mode(&config_dir.join("crpoptimizerengine.json"))
+        || read_existing_streamer_mode(&config_dir.join("crpengine.json"))
+        || read_existing_streamer_mode(&config_dir.join("crppackoptimizer.json"))
+}
+
+pub fn set_streamer_mode_for_mc_dir(mc_dir: &Path, enabled: bool) -> Result<(), String> {
+    let config_dir = mc_dir.join("config");
+    std::fs::create_dir_all(&config_dir).map_err(|e| e.to_string())?;
+    let engine_path = config_dir.join("crpoptimizerengine.json");
+    let mut obj = if engine_path.is_file() {
+        std::fs::read_to_string(&engine_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+    if !obj.contains_key("configVersion") {
+        obj.insert("configVersion".into(), Value::from(1));
+    }
+    obj.insert("streamerMode".into(), Value::from(enabled));
+    let body = serde_json::to_string_pretty(&Value::Object(obj)).map_err(|e| e.to_string())?;
+    std::fs::write(&engine_path, body).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn read_existing_streamer_mode(path: &Path) -> bool {
     fs::read_to_string(path)
         .ok()

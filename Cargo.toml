@@ -1,6 +1,6 @@
 [package]
 name = "crp-optimizer"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2021"
 description = "Safe, reversible Windows 10/11 and Linux x64 optimizer for Cartier RP"
 authors = ["Cartier RP <dev@cartier-rp.com>"]

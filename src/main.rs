@@ -288,8 +288,8 @@ fn run_test_profile_apply_rollback(root: &std::path::Path) -> Result<(), String>
     .map_err(|e| e.to_string())?;
     state.save(&paths.backup_state_file).map_err(|e| e.to_string())?;
 
-    if !mc_dir.join("mods/crpoptimizerengine-1.0.2+mc26.3.jar").is_file() {
-        return Err("crpoptimizerengine-1.0.2+mc26.3.jar missing after apply".into());
+    if !mc_dir.join("mods/crpoptimizerengine-1.0.3+mc26.3.jar").is_file() {
+        return Err("crpoptimizerengine-1.0.3+mc26.3.jar missing after apply".into());
     }
     if !mc_dir.join("config/crpoptimizerengine.json").is_file() {
         return Err("config/crpoptimizerengine.json missing after apply".into());

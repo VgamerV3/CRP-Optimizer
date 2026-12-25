@@ -275,6 +275,7 @@ pub struct OptimizerApp {
     gc_mode: GcMode,
     curated_mods: Vec<CuratedMod>,
     preset_tier: PresetTier,
+    streamer_mode: bool,
     world_res_config: WorldResolutionConfig,
     world_res_user_customized: bool,
     world_res_loaded_from_disk: bool,
@@ -428,6 +429,9 @@ impl OptimizerApp {
             }
         }
 
+        let streamer_mode = crate::minecraft::presets::read_existing_streamer_mode_for_mc_dir(
+            std::path::Path::new(&custom_mc_dir),
+        );
         let curated_mods = curated_mods_for_ultra_low(preset_tier == PresetTier::UltraLow);
         let mod_sync_status = inspect_instance_mod_sync(std::path::Path::new(&custom_mc_dir), &curated_mods);
 
@@ -490,6 +494,7 @@ impl OptimizerApp {
             gc_mode,
             curated_mods,
             preset_tier,
+            streamer_mode,
             world_res_config,
             world_res_user_customized,
             world_res_loaded_from_disk,
@@ -1619,6 +1624,7 @@ impl OptimizerApp {
         let ram_mb = self.ram_mb;
         let gc_mode = self.gc_mode;
         let preset_tier = self.preset_tier;
+        let streamer_mode = self.streamer_mode;
         let world_res_config = self.world_res_config;
         let curated_mods = self.curated_mods.clone();
         let tx = self.tx.clone();
@@ -1724,6 +1730,7 @@ impl OptimizerApp {
                 }
                 Err(e) => warnings.push(format!("Setări grafice: {}", e)),
             }
+            let _ = crate::minecraft::presets::set_streamer_mode_for_mc_dir(&mc_dir, streamer_mode);
 
             let _ = backup_state.save(&paths.backup_state_file);
             let _ = tx.send(BgEvent::SingleLauncherInstallFinished(
@@ -1756,6 +1763,10 @@ impl OptimizerApp {
             &mut self.backup_state,
         ) {
             Ok(msg) => {
+                let _ = crate::minecraft::presets::set_streamer_mode_for_mc_dir(
+                    &mc_dir,
+                    self.streamer_mode,
+                );
                 self.save_backups();
                 self.world_res_loaded_from_disk = true;
                 self.push_status(msg);
@@ -1957,6 +1968,7 @@ impl OptimizerApp {
         let ram_mb = self.ram_mb;
         let gc_mode = self.gc_mode;
         let preset_tier = self.preset_tier;
+        let streamer_mode = self.streamer_mode;
         let world_res_config = self.world_res_config;
         let curated_mods = self.curated_mods.clone();
         let tx = self.tx.clone();
@@ -2163,6 +2175,10 @@ impl OptimizerApp {
                                 e
                             )),
                         }
+                        let _ = crate::minecraft::presets::set_streamer_mode_for_mc_dir(
+                            dir,
+                            streamer_mode,
+                        );
                     }
                 }
 
@@ -3837,6 +3853,28 @@ impl OptimizerApp {
                                 WorldResolutionConfig::default_for_tier(self.preset_tier);
                         }
                         self.save_user_prefs();
+                    }
+                }
+
+                ui.add_space(8.0);
+                if ui
+                    .checkbox(
+                        &mut self.streamer_mode,
+                        "Streamer Mode (fără auto-pause la Alt+Tab și fără limitare FPS în fundal)",
+                    )
+                    .changed()
+                {
+                    let mc_dir = self.current_mc_dir();
+                    if let Err(err) = crate::minecraft::presets::set_streamer_mode_for_mc_dir(
+                        &mc_dir,
+                        self.streamer_mode,
+                    ) {
+                        self.push_status(format!("Eroare Streamer Mode: {}", err));
+                    } else {
+                        self.push_status(format!(
+                            "Streamer Mode: {} (salvat în config/crpoptimizerengine.json).",
+                            if self.streamer_mode { "ACTIV" } else { "OPRIT" }
+                        ));
                     }
                 }
 
