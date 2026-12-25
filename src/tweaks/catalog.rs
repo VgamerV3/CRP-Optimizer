@@ -698,7 +698,7 @@ pub fn all_tweaks_unfiltered() -> Vec<TweakDef> {
         TweakDef {
             id: "linux_shader_cache_threaded_gl",
             name_ro: "Cache shader persistent și Threaded OpenGL",
-            description_ro: "Activează optimizări multi-thread OpenGL și cache persistent de shadere per-instanță (__GL_THREADED_OPTIMIZATIONS=1 + ~/.cache/CRP-Optimizer/glcache pe NVIDIA; mesa_glthread=true + MESA_SHADER_CACHE_MAX_SIZE=4G pe AMD/Intel Mesa).",
+            description_ro: "Dezactiveaza threaded OpenGL instabil pe NVIDIA Linux (__GL_THREADED_OPTIMIZATIONS=0, compatibil cu Sodium) si activeaza cache persistent de shadere per-instanta (~/.cache/CRP-Optimizer/glcache pe NVIDIA; mesa_glthread=true + MESA_SHADER_CACHE_MAX_SIZE=4G pe AMD/Intel Mesa).",
             category: TweakCategory::Linux,
             risk: RiskLevel::Safe,
             recommended: true,

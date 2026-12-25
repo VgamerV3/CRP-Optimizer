@@ -27,9 +27,15 @@ Get-FileHash .\CRP-Optimizer-Setup-windows-x64.exe -Algorithm SHA256
 chmod +x CRP-Optimizer-linux-x64.AppImage && ./CRP-Optimizer-linux-x64.AppImage
 ```
 
+## Ce este nou in v2.0.2
+
+- Fix crash `SIGSEGV` pe warm-cache prin dezactivarea cache-ului manual `GL41C.glProgramBinary` in `crpoptimizerengine` (`1.0.2+mc26.3`).
+- Fix `SharedZipFileAccess` ref-counting si citire fallback in `crpoptimizerengine` (`1.0.2+mc26.3`) pentru incarcarea fiabila a pachetelor serverului multi-strat pe Minecraft 26.3.
+- Dezactivare `__GL_THREADED_OPTIMIZATIONS=0` pe NVIDIA Linux pentru compatibilitate deplina cu Sodium si prevenirea crash-urilor din driver.
+
 ## Ce este nou in v2.0.1
 
-- Inlocuire completa a vechiului `crppackoptimizer` si a numelui `crpengine` cu motorul clean-room **`crpoptimizerengine` (`1.0.1+mc26.3`)** din [VgamerV3/crpoptimizerengine](https://github.com/VgamerV3/crpoptimizerengine).
+- Inlocuire completa a vechiului `crppackoptimizer` si a numelui `crpengine` cu motorul clean-room **`crpoptimizerengine` (`1.0.2+mc26.3`)** din [VgamerV3/crpoptimizerengine](https://github.com/VgamerV3/crpoptimizerengine).
 - Stergere automata a JAR-urilor vechi `crppackoptimizer-*.jar` si `crpengine-*.jar` la sincronizare (listate si in lista de moduri blocate pentru compatibilitate).
 - Configuratie noua la `config/crpoptimizerengine.json`, cu migrare automata a optiunii `streamerMode` din vechile `config/crpengine.json` si `config/crppackoptimizer.json`.
 - **Zero excluderi Windows Defender** in modurile automate (optiunea a fost eliminata complet pentru siguranta jucatorilor).
@@ -52,7 +58,7 @@ Rezultatele variaza in functie de hardware, drivere si versiunea sistemului de o
 - Creeaza un Punct de Restaurare pe Windows (daca lipseste).
 - Aplica doar optimizarile sigure potrivite sistemului detectat (CPU, GPU, RAM, SSD/HDD).
 - Instaleaza **Adoptium Temurin Java 25** (verificat SHA-256) si configureaza preferinta GPU de performanta.
-- Creeaza profilul **`crpoptimizer`** (Fabric Loader 0.20.1 / Minecraft 26.3) in launcher-ele detectate si sincronizeaza cele 20 de moduri verificate criptografic (SHA-256 si SHA-512), inclusiv `crpoptimizerengine-1.0.1+mc26.3.jar`, `fastboot26`, `Sodium`, `Lithium`, `FerriteCore`, `ModernFix` si `Raise Sound Limit Simplified`.
+- Creeaza profilul **`crpoptimizer`** (Fabric Loader 0.20.1 / Minecraft 26.3) in launcher-ele detectate si sincronizeaza cele 20 de moduri verificate criptografic (SHA-256 si SHA-512), inclusiv `crpoptimizerengine-1.0.2+mc26.3.jar`, `fastboot26`, `Sodium`, `Lithium`, `FerriteCore`, `ModernFix` si `Raise Sound Limit Simplified`.
 - Blocheaza automat modurile problematice (`crppackoptimizer`, `crpengine`, `immediatelyfast`, `entityculling`, `c2me`, `placeholder-api`, `ixeris`).
 - Ruleaza Curatarea Sigura pe fisiere temporare fara a atinge lumi, conturi, screenshot-uri sau servere salvate.
 

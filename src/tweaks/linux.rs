@@ -80,7 +80,7 @@ impl LinuxLaunchProfile {
         if self.threaded_gl {
             match self.prime_vendor {
                 Some(GpuVendor::Nvidia) => {
-                    env.insert("__GL_THREADED_OPTIMIZATIONS".into(), "1".into());
+                    env.insert("__GL_THREADED_OPTIMIZATIONS".into(), "0".into());
                     env.insert("__GL_SHADER_DISK_CACHE".into(), "1".into());
                     env.insert("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP".into(), "1".into());
                     if let Some(dir) = &self.shader_cache_dir {
@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(env.get("__NV_PRIME_RENDER_OFFLOAD").map(String::as_str), Some("1"));
         assert_eq!(env.get("__GLX_VENDOR_LIBRARY_NAME").map(String::as_str), Some("nvidia"));
         assert_eq!(env.get("__VK_LAYER_NV_optimus").map(String::as_str), Some("NVIDIA_only"));
-        assert_eq!(env.get("__GL_THREADED_OPTIMIZATIONS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("__GL_THREADED_OPTIMIZATIONS").map(String::as_str), Some("0"));
         assert_eq!(
             env.get("__GL_SHADER_DISK_CACHE_PATH").map(String::as_str),
             Some("/home/u/.cache/CRP-Optimizer/glcache")
