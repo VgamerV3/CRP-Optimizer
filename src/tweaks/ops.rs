@@ -85,8 +85,18 @@ pub fn restore_registry_value(backup: &RegistryBackup) -> Result<(), TweakOpErro
                 key.set_raw_value(&backup.value_name, &raw)
                     .map_err(|e| map_io_err(e, "restaurare valoare registru"))?;
             }
-        } else if let Ok(key) = root.open_subkey_with_flags(&backup.subkey, KEY_SET_VALUE) {
-            let _ = key.delete_value(&backup.value_name);
+        } else {
+            match root.open_subkey_with_flags(&backup.subkey, KEY_SET_VALUE) {
+                Ok(key) => {
+                    if let Err(e) = key.delete_value(&backup.value_name) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            return Err(map_io_err(e, "stergere valoare registru"));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(map_io_err(e, "deschidere cheie registru la restaurare")),
+            }
         }
         Ok(())
     }
@@ -159,9 +169,13 @@ pub fn restore_service_start_type(backup: &ServiceBackup) -> Result<(), TweakOpE
                 backup.service_name
             );
             let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-            if let Ok(key) = hklm.open_subkey_with_flags(&subkey, KEY_SET_VALUE) {
-                key.set_value("Start", &orig)
-                    .map_err(|e| map_io_err(e, "restaurare serviciu"))?;
+            match hklm.open_subkey_with_flags(&subkey, KEY_SET_VALUE) {
+                Ok(key) => {
+                    key.set_value("Start", &orig)
+                        .map_err(|e| map_io_err(e, "restaurare serviciu"))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(map_io_err(e, "deschidere serviciu la restaurare")),
             }
         }
         Ok(())
@@ -234,10 +248,20 @@ pub fn restore_scheduled_task(backup: &ScheduledTaskBackup) -> Result<(), TweakO
         } else {
             "/DISABLE"
         };
-        let _ = Command::new("schtasks.exe")
+        let out = Command::new("schtasks.exe")
             .args(["/Change", "/TN", &backup.task_path, flag])
             .creation_flags(CREATE_NO_WINDOW)
-            .output();
+            .output()
+            .map_err(|e| TweakOpError::Failed(format!("Restaurare task {} esuata: {}", backup.task_path, e)))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(TweakOpError::Failed(format!(
+                "schtasks /Change pentru {} a esuat (exit {:?}): {}",
+                backup.task_path,
+                out.status.code(),
+                if stderr.is_empty() { "eroare necunoscuta" } else { &stderr }
+            )));
+        }
         Ok(())
     }
 
@@ -309,7 +333,7 @@ pub fn restore_command_backup(backup: &CommandBackup) -> Result<(), TweakOpError
         if backup.kind == "fsutil_disablelastaccess"
             && matches!(backup.original_value.as_str(), "0" | "1" | "2" | "3")
         {
-            let _ = Command::new("fsutil.exe")
+            let out = Command::new("fsutil.exe")
                 .args([
                     "behavior",
                     "set",
@@ -317,7 +341,17 @@ pub fn restore_command_backup(backup: &CommandBackup) -> Result<(), TweakOpError
                     &backup.original_value,
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
-                .status();
+                .output()
+                .map_err(|e| TweakOpError::Failed(format!("Restaurare fsutil disablelastaccess esuata: {}", e)))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(TweakOpError::Failed(format!(
+                    "fsutil behavior set disablelastaccess {} a esuat (exit {:?}): {}",
+                    backup.original_value,
+                    out.status.code(),
+                    if stderr.is_empty() { "eroare necunoscuta" } else { &stderr }
+                )));
+            }
         } else if backup.kind == "defender_exclusion_path" {
             if !is_safe_defender_target(&backup.target) {
                 return Err(TweakOpError::Failed(
@@ -495,10 +529,20 @@ pub fn restore_command_backup(backup: &CommandBackup) -> Result<(), TweakOpError
             && is_valid_netsh_tcp_setting(&backup.target, &backup.original_value)
         {
             let setting = format!("{}={}", backup.target, backup.original_value);
-            let _ = Command::new("netsh.exe")
+            let out = Command::new("netsh.exe")
                 .args(["int", "tcp", "set", "global", &setting])
                 .creation_flags(CREATE_NO_WINDOW)
-                .status();
+                .output()
+                .map_err(|e| TweakOpError::Failed(format!("Restaurare netsh {} esuata: {}", setting, e)))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(TweakOpError::Failed(format!(
+                    "netsh int tcp set global {} a esuat (exit {:?}): {}",
+                    setting,
+                    out.status.code(),
+                    if stderr.is_empty() { "eroare necunoscuta" } else { &stderr }
+                )));
+            }
         }
         Ok(())
     }
@@ -1122,7 +1166,8 @@ pub fn is_safe_defender_target(input: &str) -> bool {
         && !trimmed.chars().any(|c| c.is_control())
 }
 
-/// Checks whether a target path/process is still listed in `Get-MpPreference` line output.
+/// Checks whether a target path/process is still listed in `Get-MpPreference` line output
+/// (retained strictly for legacy Windows Defender backup rollback verification).
 pub fn is_mp_preference_target_present(get_mp_output: &str, target: &str) -> bool {
     let needle = target.trim().to_ascii_lowercase();
     if needle.is_empty() {
@@ -1131,177 +1176,6 @@ pub fn is_mp_preference_target_present(get_mp_output: &str, target: &str) -> boo
     get_mp_output
         .lines()
         .any(|line| line.trim().to_ascii_lowercase() == needle)
-}
-
-/// Adds reversible Windows Defender exclusions for `.minecraft`, Temurin 25 directory,
-/// Modrinth bundled Java directories, Official Launcher runtime directories, and exact
-/// `javaw.exe` / `java.exe` paths, and caps `ScanAvgCPULoadFactor` to 20.
-pub fn apply_defender_minecraft_exclusions(
-    mc_dir: &std::path::Path,
-    temurin_dir: &std::path::Path,
-    javaw_path: &std::path::Path,
-) -> Result<Vec<BackupEntry>, TweakOpError> {
-    apply_defender_minecraft_exclusions_multi(
-        &[mc_dir.to_path_buf(), temurin_dir.to_path_buf()],
-        &[javaw_path.to_path_buf()],
-    )
-}
-
-/// Multi-path variant adding reversible Windows Defender exclusions for all provided
-/// runtime/game folders and Java executables (Temurin/Adoptium, Modrinth, Official).
-pub fn apply_defender_minecraft_exclusions_multi(
-    exclusion_dirs: &[std::path::PathBuf],
-    exclusion_procs: &[std::path::PathBuf],
-) -> Result<Vec<BackupEntry>, TweakOpError> {
-    let mut dirs_str: Vec<String> = Vec::new();
-    let mut seen_dirs = std::collections::HashSet::new();
-    for p in exclusion_dirs {
-        let s = p.to_string_lossy().to_string();
-        if !is_safe_defender_target(&s) {
-            return Err(TweakOpError::Failed(
-                "Cale invalida pentru excluderea Windows Defender.".into(),
-            ));
-        }
-        if seen_dirs.insert(s.to_ascii_lowercase()) {
-            dirs_str.push(s);
-        }
-    }
-
-    let mut procs_str: Vec<String> = Vec::new();
-    let mut seen_procs = std::collections::HashSet::new();
-    for p in exclusion_procs {
-        let s = p.to_string_lossy().to_string();
-        if !is_safe_defender_target(&s) {
-            return Err(TweakOpError::Failed(
-                "Proces invalid pentru excluderea Windows Defender.".into(),
-            ));
-        }
-        if seen_procs.insert(s.to_ascii_lowercase()) {
-            procs_str.push(s);
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut backups = Vec::new();
-
-        for path_str in &dirs_str {
-            let out = Command::new("powershell.exe")
-                .env("CRP_MP_TARGET", path_str)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    "Add-MpPreference -ExclusionPath $env:CRP_MP_TARGET",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map_err(|e| TweakOpError::Failed(e.to_string()))?;
-            if out.status.success() {
-                backups.push(BackupEntry::Command(CommandBackup {
-                    kind: "defender_exclusion_path".into(),
-                    target: path_str.clone(),
-                    original_value: "removed".into(),
-                }));
-            }
-        }
-
-        for proc_str in &procs_str {
-            if let Ok(out) = Command::new("powershell.exe")
-                .env("CRP_MP_TARGET", proc_str)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    "Add-MpPreference -ExclusionProcess $env:CRP_MP_TARGET",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                if out.status.success() {
-                    backups.push(BackupEntry::Command(CommandBackup {
-                        kind: "defender_exclusion_process".into(),
-                        target: proc_str.clone(),
-                        original_value: "removed".into(),
-                    }));
-                }
-            }
-        }
-
-        let prev_cpu = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                "(Get-MpPreference).ScanAvgCPULoadFactor",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()
-            .and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                s.parse::<u32>().ok().map(|v| v.to_string())
-            })
-            .unwrap_or_else(|| "50".into());
-
-        if let Ok(out) = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                "Set-MpPreference -ScanAvgCPULoadFactor 20",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if out.status.success() {
-                backups.push(BackupEntry::Command(CommandBackup {
-                    kind: "defender_scan_cpu_load".into(),
-                    target: "ScanAvgCPULoadFactor".into(),
-                    original_value: prev_cpu,
-                }));
-            }
-        }
-
-        Ok(backups)
-    }
-
-    #[cfg(not(windows))]
-    {
-        let mut backups = Vec::new();
-        for d in dirs_str {
-            backups.push(BackupEntry::Command(CommandBackup {
-                kind: "defender_exclusion_path".into(),
-                target: d,
-                original_value: "removed".into(),
-            }));
-        }
-        for p in procs_str {
-            backups.push(BackupEntry::Command(CommandBackup {
-                kind: "defender_exclusion_process".into(),
-                target: p,
-                original_value: "removed".into(),
-            }));
-        }
-        backups.push(BackupEntry::Command(CommandBackup {
-            kind: "defender_scan_cpu_load".into(),
-            target: "ScanAvgCPULoadFactor".into(),
-            original_value: "50".into(),
-        }));
-        Ok(backups)
-    }
 }
 
 pub fn restore_entry(entry: &BackupEntry) -> Result<(), TweakOpError> {

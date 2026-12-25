@@ -2,7 +2,10 @@ pub mod catalog;
 pub mod linux;
 pub mod ops;
 
-use crate::backup::{BackupEntry, BackupState, CommandBackup, RegHive, RegValueData};
+use crate::backup::{
+    write_restore_receipt, BackupEntry, BackupError, BackupState, CommandBackup, RegHive,
+    RegValueData, RestoreReceipt, RestoreReceiptEntry,
+};
 use crate::minecraft::java::find_installed_temurin_25;
 use crate::paths::AppPaths;
 use crate::system::{GpuVendor, SystemInfo};
@@ -201,10 +204,6 @@ fn apply_tweak_batch(
     let mut errors = Vec::new();
 
     for tweak in all_tweaks() {
-        // Explicit security guard: never auto-apply Windows Defender exclusions in any batch mode.
-        if tweak.id == "defender_minecraft_exclusions" {
-            continue;
-        }
         if recommended_only && !tweak.recommended {
             continue;
         }
@@ -243,6 +242,91 @@ pub fn revert_all_tweaks_with_paths(
         }
     }
     (reverted, errors)
+}
+
+/// 1-click Full Revert: restores ALL recorded tweaks, ALL backed-up files (presets, launcher profiles,
+/// mod configs), verifies SHA-256 digests, writes a checksummed {@link RestoreReceipt}, and never
+/// swallows any restore or cleanup failure.
+pub fn full_revert_with_receipt(
+    backup_state: &mut BackupState,
+    paths: &AppPaths,
+) -> Result<(RestoreReceipt, std::path::PathBuf), BackupError> {
+    let mut receipt_entries = Vec::new();
+    let mut restored_tweaks = 0usize;
+    let mut restored_files = 0usize;
+    let mut error_messages = Vec::new();
+
+    for id in backup_state.applied_tweak_ids() {
+        match revert_tweak_with_paths(&id, backup_state, paths) {
+            Ok(msg) => {
+                restored_tweaks += 1;
+                receipt_entries.push(RestoreReceiptEntry {
+                    kind: "tweak".into(),
+                    target: id,
+                    ok: true,
+                    detail: msg,
+                    sha256: None,
+                });
+            }
+            Err(e) => {
+                let msg = format!("{}: {}", id, e);
+                error_messages.push(msg.clone());
+                receipt_entries.push(RestoreReceiptEntry {
+                    kind: "tweak".into(),
+                    target: id,
+                    ok: false,
+                    detail: msg,
+                    sha256: None,
+                });
+            }
+        }
+    }
+
+    for key in backup_state.file_backup_keys() {
+        let meta = backup_state.file_backups.get(&key).cloned();
+        let target_label = meta
+            .as_ref()
+            .map(|m| m.original_path.clone())
+            .unwrap_or_else(|| key.clone());
+        let expected_sha = meta.and_then(|m| m.original_sha256);
+        match backup_state.restore_file(&key) {
+            Ok(true) => {
+                restored_files += 1;
+                receipt_entries.push(RestoreReceiptEntry {
+                    kind: "file".into(),
+                    target: target_label,
+                    ok: true,
+                    detail: format!("Restaurat {}", key),
+                    sha256: expected_sha,
+                });
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let msg = format!("{} ({}): {}", key, target_label, e);
+                error_messages.push(msg.clone());
+                receipt_entries.push(RestoreReceiptEntry {
+                    kind: "file".into(),
+                    target: target_label,
+                    ok: false,
+                    detail: msg,
+                    sha256: expected_sha,
+                });
+            }
+        }
+    }
+
+    backup_state.save(&paths.backup_state_file)?;
+    let receipt = RestoreReceipt::build(restored_tweaks, restored_files, receipt_entries);
+    let receipt_path = write_restore_receipt(&paths.backups_dir, &receipt)?;
+
+    if !error_messages.is_empty() {
+        return Err(BackupError::RestoreFailed(format!(
+            "{} (chitanță audit: {})",
+            error_messages.join("; "),
+            receipt_path.display()
+        )));
+    }
+    Ok((receipt, receipt_path))
 }
 
 pub fn find_tweak(id: &str) -> Option<TweakDef> {
@@ -558,12 +642,6 @@ fn execute_tweak_ops(
                 "ShowStartupPanel",
                 &RegValueData::Dword(0),
             )?);
-        }
-
-        "defender_minecraft_exclusions" => {
-            return Err(TweakOpError::Failed(
-                "Excluderile automate Windows Defender au fost eliminate din motive de securitate. Poti anula doar backup-urile vechi existente.".into(),
-            ));
         }
 
         "linux_gamemoderun_wrapper"
@@ -1026,6 +1104,7 @@ mod tests {
             hwid: "a".repeat(64),
             device_name: "TEST-PC (Desktop)".into(),
             is_laptop: false,
+            storage_kind: crate::system::StorageKind::Ssd,
             linux_diag: if cfg!(target_os = "linux") {
                 Some(crate::system::LinuxDiagnostics {
                     distro_name: "CachyOS Linux".into(),
@@ -1227,5 +1306,44 @@ mod tests {
         let (reverted, errs) = revert_all_tweaks(&mut state);
         assert!(errs.is_empty());
         assert_eq!(reverted, 4);
+    }
+
+    #[test]
+    fn full_revert_with_receipt_restores_tweaks_and_files_and_fails_loudly_on_corrupt_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().join("opt"));
+        paths.ensure_dirs().unwrap();
+        let mc_dir = dir.path().join("mc");
+        std::fs::create_dir_all(&mc_dir).unwrap();
+        let options = mc_dir.join("options.txt");
+        std::fs::write(&options, "renderDistance:12\n").unwrap();
+
+        let sys = mock_sys(GpuVendor::Nvidia, false, 16384);
+        let mut state = BackupState::default();
+        let (applied, errs) = apply_tweak_batch(&sys, &mut state, true, &paths);
+        assert!(errs.is_empty());
+        assert!(applied >= 1);
+
+        crate::minecraft::presets::apply_minecraft_presets_for_system(
+            &mc_dir,
+            crate::minecraft::presets::PresetTier::Balanced,
+            16384,
+            8,
+            &paths,
+            &mut state,
+        )
+        .unwrap();
+        state.save(&paths.backup_state_file).unwrap();
+        assert_ne!(std::fs::read_to_string(&options).unwrap(), "renderDistance:12\n");
+
+        let (receipt, receipt_path) = full_revert_with_receipt(&mut state, &paths).unwrap();
+        assert!(receipt.verify_digest());
+        assert_eq!(receipt.error_count, 0);
+        assert_eq!(receipt.restored_tweaks, applied);
+        assert!(receipt.restored_files >= 2);
+        assert!(receipt_path.exists());
+        assert_eq!(std::fs::read_to_string(&options).unwrap(), "renderDistance:12\n");
+        assert!(state.applied_tweak_ids().is_empty());
+        assert!(state.file_backups.is_empty());
     }
 }

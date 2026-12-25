@@ -12,6 +12,7 @@ use crate::paths::AppPaths;
 use crate::security::{
     build_strict_client, is_allowed_https_url, verify_sha256_bytes, DOWNLOAD_ALLOWED_HOSTS,
 };
+use crate::system::StorageKind;
 use crate::tweaks::ops::apply_registry_value;
 
 #[derive(Debug, Error)]
@@ -64,6 +65,18 @@ pub fn build_jvm_args_for_system(
     gc_mode: GcMode,
     total_ram_mb: u64,
     logical_cores: usize,
+) -> String {
+    build_jvm_args_for_profile(ram_mb, gc_mode, total_ram_mb, logical_cores, StorageKind::Unknown)
+}
+
+/// Hardware-profiled Java 25 JVM arguments adapting heap, GC pause targets, JIT threads,
+/// and page pre-touching to host RAM, logical CPU cores, and SSD vs HDD storage.
+pub fn build_jvm_args_for_profile(
+    ram_mb: u64,
+    gc_mode: GcMode,
+    total_ram_mb: u64,
+    logical_cores: usize,
+    storage_kind: StorageKind,
 ) -> String {
     if total_ram_mb <= 4_608 {
         let xmx = ram_mb.clamp(768, 1536);
@@ -138,28 +151,37 @@ pub fn build_jvm_args_for_system(
         };
     }
 
-    // 12-16 GB and 24+ GB systems: full real-time pause targets and pre-touched heap pages.
+    // 12-16 GB and 24+ GB systems: full real-time pause targets; avoid AlwaysPreTouch on HDD to prevent paging stalls.
     let clamped = ram_mb.clamp(2048, 12288);
-    let xms = (clamped / 2).max(1024);
+    let xms = if storage_kind == StorageKind::Hdd {
+        (clamped / 4).max(1024)
+    } else {
+        (clamped / 2).max(1024)
+    };
     let region_mb = if clamped >= 10_240 { 16 } else { 8 };
+    let pretouch_flag = if storage_kind == StorageKind::Hdd {
+        ""
+    } else {
+        " -XX:+AlwaysPreTouch"
+    };
 
     match gc_mode {
         GcMode::G1Gc => format!(
             "-Dfile.encoding=UTF-8 -Xmx{}M -Xms{}M -XX:+UseG1GC -XX:+UseCompactObjectHeaders \
              -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=50 -XX:+UnlockExperimentalVMOptions \
-             -XX:+DisableExplicitGC -XX:+AlwaysPreTouch -XX:G1NewSizePercent=30 \
+             -XX:+DisableExplicitGC{} -XX:G1NewSizePercent=30 \
              -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize={}M -XX:G1ReservePercent=20 \
              -XX:G1HeapWastePercent=5 -XX:G1MixedGCCountTarget=4 \
              -XX:InitiatingHeapOccupancyPercent=15 -XX:G1MixedGCLiveThresholdPercent=90 \
              -XX:G1RSetUpdatingPauseTimePercent=5 -XX:SurvivorRatio=32 \
              -XX:+PerfDisableSharedMem -XX:MaxTenuringThreshold=1{}",
-            clamped, xms, region_mb, ci_flag
+            clamped, xms, pretouch_flag, region_mb, ci_flag
         ),
         GcMode::GenerationalZgc => format!(
             "-Dfile.encoding=UTF-8 -Xmx{}M -Xms{}M -XX:+UseZGC -XX:+UseCompactObjectHeaders \
-             -XX:+DisableExplicitGC -XX:+AlwaysPreTouch -XX:+ZUncommit -XX:ZUncommitDelay=30 \
+             -XX:+DisableExplicitGC{} -XX:+ZUncommit -XX:ZUncommitDelay=30 \
              -XX:+PerfDisableSharedMem{}",
-            clamped, xms, ci_flag
+            clamped, xms, pretouch_flag, ci_flag
         ),
     }
 }
@@ -934,5 +956,15 @@ mod tests {
             builder.finish().unwrap();
         }
         assert!(extract_targz_safely(&bad_tar, &dest).is_err());
+    }
+
+    #[test]
+    fn jvm_profile_adapts_pretouch_to_ssd_vs_hdd() {
+        let ssd = build_jvm_args_for_profile(6144, GcMode::G1Gc, 16384, 8, StorageKind::Ssd);
+        let hdd = build_jvm_args_for_profile(6144, GcMode::G1Gc, 16384, 8, StorageKind::Hdd);
+        assert!(ssd.contains("-XX:+AlwaysPreTouch"));
+        assert!(!hdd.contains("-XX:+AlwaysPreTouch"));
+        assert!(ssd.contains("-Xms3072M"));
+        assert!(hdd.contains("-Xms1536M"));
     }
 }

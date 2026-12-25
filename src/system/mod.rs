@@ -190,6 +190,24 @@ impl HybridCpuLayout {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StorageKind {
+    Ssd,
+    Hdd,
+    #[default]
+    Unknown,
+}
+
+impl StorageKind {
+    pub fn label_ro(self) -> &'static str {
+        match self {
+            StorageKind::Ssd => "SSD / NVMe",
+            StorageKind::Hdd => "HDD (mecanic)",
+            StorageKind::Unknown => "Necunoscut",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinuxDiagnostics {
     pub distro_name: String,
@@ -225,6 +243,8 @@ pub struct SystemInfo {
     pub device_name: String,
     #[serde(default)]
     pub is_laptop: bool,
+    #[serde(default)]
+    pub storage_kind: StorageKind,
     #[serde(default)]
     pub linux_diag: Option<LinuxDiagnostics>,
 }
@@ -278,6 +298,7 @@ impl SystemInfo {
         let is_admin = detect_is_admin();
         let hwid = compute_hwid(&cpu_model);
         let is_laptop = detect_is_laptop();
+        let storage_kind = detect_storage_kind();
         let host = System::host_name();
         let device_name = build_device_name(host.as_deref(), is_laptop);
         let linux_diag = detect_linux_diagnostics(&os_name, &gpus);
@@ -301,6 +322,7 @@ impl SystemInfo {
             hwid,
             device_name,
             is_laptop,
+            storage_kind,
             linux_diag,
         }
     }
@@ -1113,6 +1135,152 @@ fn detect_is_admin() -> bool {
     false
 }
 
+/// Parses a Linux `/sys/block/<dev>/queue/rotational` value (`"0"` -> SSD, `"1"` -> HDD).
+pub fn parse_linux_rotational_flag(raw: &str) -> StorageKind {
+    match raw.trim() {
+        "0" => StorageKind::Ssd,
+        "1" => StorageKind::Hdd,
+        _ => StorageKind::Unknown,
+    }
+}
+
+/// Extracts base block device name from a `/dev/...` path (e.g. `/dev/nvme0n1p2` -> `nvme0n1`, `/dev/sda1` -> `sda`).
+pub fn base_block_device_name(dev_path: &str) -> Option<String> {
+    let trimmed = dev_path.trim();
+    let name = trimmed.strip_prefix("/dev/").unwrap_or(trimmed);
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    if (name.starts_with("nvme") || name.starts_with("mmcblk")) && name.contains('p') {
+        if let Some(pos) = name.rfind('p') {
+            if name[pos + 1..].chars().all(|c| c.is_ascii_digit()) {
+                return Some(name[..pos].to_string());
+            }
+        }
+    }
+    let stripped = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    if stripped.is_empty() {
+        Some(name.to_string())
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_storage_kind() -> StorageKind {
+    let target = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let df_out = std::process::Command::new("df")
+        .arg("-P")
+        .arg(&target)
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+    if let Some(out) = df_out {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = text.lines().nth(1) {
+            if let Some(dev) = line.split_whitespace().next() {
+                if let Some(base) = base_block_device_name(dev) {
+                    let sysfs = format!("/sys/block/{}/queue/rotational", base);
+                    if let Ok(flag) = std::fs::read_to_string(sysfs) {
+                        let kind = parse_linux_rotational_flag(&flag);
+                        if kind != StorageKind::Unknown {
+                            return kind;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: inspect any real block device rotational flag under /sys/block
+    if let Ok(entries) = std::fs::read_dir("/sys/block") {
+        let mut saw_hdd = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
+                continue;
+            }
+            if let Ok(flag) = std::fs::read_to_string(entry.path().join("queue/rotational")) {
+                match parse_linux_rotational_flag(&flag) {
+                    StorageKind::Ssd => return StorageKind::Ssd,
+                    StorageKind::Hdd => saw_hdd = true,
+                    StorageKind::Unknown => {}
+                }
+            }
+        }
+        if saw_hdd {
+            return StorageKind::Hdd;
+        }
+    }
+    StorageKind::Unknown
+}
+
+#[cfg(windows)]
+fn detect_storage_kind() -> StorageKind {
+    use std::mem::size_of;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let device_path: Vec<u16> = format!("\\\\.\\{}\0", drive.trim_end_matches('\\'))
+        .encode_utf16()
+        .collect();
+
+    unsafe {
+        let handle = CreateFileW(
+            device_path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return StorageKind::Unknown;
+        }
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut desc: DEVICE_SEEK_PENALTY_DESCRIPTOR = std::mem::zeroed();
+        let mut bytes_ret: u32 = 0;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            (&mut desc as *mut DEVICE_SEEK_PENALTY_DESCRIPTOR).cast(),
+            size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            &mut bytes_ret,
+            ptr::null_mut(),
+        );
+        CloseHandle(handle);
+        if ok != 0 && bytes_ret >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32 {
+            if desc.IncursSeekPenalty == 0 {
+                StorageKind::Ssd
+            } else {
+                StorageKind::Hdd
+            }
+        } else {
+            StorageKind::Unknown
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn detect_storage_kind() -> StorageKind {
+    StorageKind::Unknown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1256,5 +1424,17 @@ mod tests {
         assert_ne!(base, new_gpu);
         assert_ne!(base, new_ram);
         assert_ne!(base, new_pc);
+    }
+
+    #[test]
+    fn storage_kind_parses_rotational_and_block_devices() {
+        assert_eq!(parse_linux_rotational_flag("0\n"), StorageKind::Ssd);
+        assert_eq!(parse_linux_rotational_flag("1"), StorageKind::Hdd);
+        assert_eq!(parse_linux_rotational_flag(""), StorageKind::Unknown);
+
+        assert_eq!(base_block_device_name("/dev/nvme0n1p2").as_deref(), Some("nvme0n1"));
+        assert_eq!(base_block_device_name("/dev/sda1").as_deref(), Some("sda"));
+        assert_eq!(base_block_device_name("/dev/mmcblk0p1").as_deref(), Some("mmcblk0"));
+        assert_eq!(base_block_device_name("/dev/mapper/root"), None);
     }
 }

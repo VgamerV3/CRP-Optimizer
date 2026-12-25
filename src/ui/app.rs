@@ -23,7 +23,7 @@ use crate::minecraft::cleaner::{
 };
 use crate::minecraft::instances::register_crpoptimizer_instance;
 use crate::minecraft::java::{
-    build_jvm_args_for_system, compute_recommended_ram_mb, download_and_install_temurin_25,
+    build_jvm_args_for_profile, compute_recommended_ram_mb, download_and_install_temurin_25,
     enable_high_perf_gpu_for_java, find_installed_temurin_25, GcMode,
 };
 use crate::minecraft::launchers::{detect_launchers, DetectedLauncher, EnvRoots, CRP_INSTANCE_NAME};
@@ -53,7 +53,8 @@ use crate::system::SystemInfo;
 use crate::tweaks::catalog::{all_tweaks, compute_recommended_pagefile_mb, RiskLevel, TweakCategory};
 use crate::tweaks::ops::c_drive_free_gb;
 use crate::tweaks::{
-    apply_all_applicable, apply_all_recommended, apply_tweak, revert_all_tweaks, revert_tweak,
+    apply_all_applicable, apply_all_recommended, apply_tweak, full_revert_with_receipt,
+    revert_tweak,
 };
 use crate::ui::onboarding::{
     can_perform_modifications, render_login_gate, render_onboarding_presentation, LoginGateAction,
@@ -994,11 +995,12 @@ impl OptimizerApp {
                             self.java_release_label = format!("Temurin {}", rel);
                             let gpu_res =
                                 enable_high_perf_gpu_for_java(&javaw, &mut self.backup_state);
-                            let args = build_jvm_args_for_system(
+                            let args = build_jvm_args_for_profile(
                                 self.ram_mb,
                                 self.gc_mode,
                                 self.sys_info.total_ram_mb,
                                 self.sys_info.logical_cores,
+                                self.sys_info.storage_kind,
                             );
                             let mc_dir = self.current_mc_dir();
                             let kind = self.selected_launcher().kind;
@@ -1357,22 +1359,22 @@ impl OptimizerApp {
             let gm_msg = self.game_mode.deactivate(&mut self.backup_state);
             self.push_status(gm_msg);
         }
-        let (rev, errs) = revert_all_tweaks(&mut self.backup_state);
-        if !self.backup_state.file_backups.is_empty() {
-            match restore_minecraft_presets(&mut self.backup_state) {
-                Ok(msg) => self.push_status(msg),
-                Err(e) => self.push_status(format!("Restaurare Minecraft: {}", e)),
+        match full_revert_with_receipt(&mut self.backup_state, &self.paths) {
+            Ok((receipt, receipt_path)) => {
+                self.auto_setup_summary = None;
+                self.auto_setup_warnings.clear();
+                self.push_status(format!(
+                    "Revenire totală verificată SHA-256: {} optimizări și {} fișiere restaurate (chitanță: {}, sha256: {}...).",
+                    receipt.restored_tweaks,
+                    receipt.restored_files,
+                    receipt_path.display(),
+                    &receipt.receipt_sha256[..12.min(receipt.receipt_sha256.len())]
+                ));
             }
-        }
-        self.save_backups();
-        self.auto_setup_summary = None;
-        self.auto_setup_warnings.clear();
-        self.push_status(format!(
-            "Revenire totală finalizată: {} optimizări Windows restaurate la valorile originale.",
-            rev
-        ));
-        for e in errs {
-            self.push_status(format!("Eroare restaurare: {}", e));
+            Err(e) => {
+                self.save_backups();
+                self.push_status(format!("EROARE REVENIRE TOTALĂ (nimic nu a fost ascuns): {}", e));
+            }
         }
         self.send_telemetry_if_consented();
     }
@@ -1433,11 +1435,12 @@ impl OptimizerApp {
         let Some(javaw) = self.installed_javaw.clone() else {
             return;
         };
-        let args = build_jvm_args_for_system(
+        let args = build_jvm_args_for_profile(
             self.ram_mb,
             self.gc_mode,
             self.sys_info.total_ram_mb,
             self.sys_info.logical_cores,
+            self.sys_info.storage_kind,
         );
         let mc_dir = self.current_mc_dir();
         let kind = self.selected_launcher().kind;
@@ -1474,11 +1477,12 @@ impl OptimizerApp {
         let mc_dir = self.current_mc_dir();
         let javaw = self.installed_javaw.clone().unwrap_or_default();
         let ram_mb = self.ram_mb;
-        let args = build_jvm_args_for_system(
+        let args = build_jvm_args_for_profile(
             self.ram_mb,
             self.gc_mode,
             self.sys_info.total_ram_mb,
             self.sys_info.logical_cores,
+            self.sys_info.storage_kind,
         );
         let paths = self.paths.clone();
         let mut backup_state = self.backup_state.clone();
@@ -1652,11 +1656,12 @@ impl OptimizerApp {
             }
 
             // 2. Fetch Fabric 26.3 metadata and register/update 'crpoptimizer' instance
-            let args = build_jvm_args_for_system(
+            let args = build_jvm_args_for_profile(
                 ram_mb,
                 gc_mode,
                 sys_info.total_ram_mb,
                 sys_info.logical_cores,
+                sys_info.storage_kind,
             );
             let fabric_profile = match fetch_fabric_loader_profile_json() {
                 Ok(p) => Some(p),
@@ -2042,11 +2047,12 @@ impl OptimizerApp {
             }
 
             let mc_available = any_launcher_detected || mc_dir.exists();
-            let args = build_jvm_args_for_system(
+            let args = build_jvm_args_for_profile(
                 ram_mb,
                 gc_mode,
                 sys_info.total_ram_mb,
                 sys_info.logical_cores,
+                sys_info.storage_kind,
             );
             let mut target_launchers: Vec<(crate::minecraft::launchers::LauncherKind, PathBuf)> =
                 Vec::new();
@@ -3018,6 +3024,10 @@ impl OptimizerApp {
                                 ui.end_row();
                             }
 
+                            ui.label(RichText::new("Stocare sistem:").color(INK_3));
+                            ui.label(self.sys_info.storage_kind.label_ro());
+                            ui.end_row();
+
                             ui.label(RichText::new("Ecran tactil:").color(INK_3));
                             ui.label(if self.sys_info.has_touchscreen {
                                 "Da (optimizările touch sunt sărite automat)"
@@ -3952,11 +3962,12 @@ impl OptimizerApp {
                         self.save_user_prefs();
                     }
 
-                    let mut jvm_preview = build_jvm_args_for_system(
+                    let mut jvm_preview = build_jvm_args_for_profile(
                         self.ram_mb,
                         self.gc_mode,
                         self.sys_info.total_ram_mb,
                         self.sys_info.logical_cores,
+                        self.sys_info.storage_kind,
                     );
                     ui.label(
                         RichText::new(

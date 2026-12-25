@@ -132,10 +132,6 @@ impl TweakDef {
     /// Checks if this tweak is applicable to the detected machine hardware.
     pub fn applicability(&self, sys: &SystemInfo) -> (bool, Option<&'static str>) {
         match self.id {
-            "defender_minecraft_exclusions" => (
-                false,
-                Some("Dezactivat din motive de securitate (disponibil doar pentru revenirea backup-urilor vechi)."),
-            ),
             "linux_gamemoderun_wrapper" => {
                 let avail = sys
                     .linux_diag

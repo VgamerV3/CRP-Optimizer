@@ -952,8 +952,40 @@ pub fn apply_minecraft_presets_for_system_with_resolution(
         paths,
         backup_state,
     )?;
+    let crp_engine_path = config_dir.join("crpengine.json");
+    let existing_engine_streamer = read_existing_streamer_mode(&crp_engine_path);
     let crp_config_path = config_dir.join("crppackoptimizer.json");
-    let existing_streamer_mode = read_existing_streamer_mode(&crp_config_path);
+    let existing_streamer_mode = existing_engine_streamer || read_existing_streamer_mode(&crp_config_path);
+    let engine_workers = if tier == PresetTier::UltraLow || total_ram_mb <= 4_608 {
+        1
+    } else if logical_cores <= 4 || total_ram_mb <= 6_144 {
+        2
+    } else {
+        4.min((logical_cores / 2).max(2))
+    };
+    let crp_engine_json = serde_json::to_string_pretty(&serde_json::json!({
+        "configVersion": 1,
+        "mobileLowRamMode": false,
+        "maxAtlasSize": 0,
+        "workerThreads": engine_workers,
+        "rendererBackend": "auto",
+        "shaderCompileBudgetMs": 8,
+        "keepaliveIntervalMs": 1500,
+        "streamerMode": existing_streamer_mode,
+        "attestationEnabled": true,
+        "displayCullDistance": if tier == PresetTier::UltraLow { 48 } else { 80 },
+        "entityAnimLodDistance": if tier == PresetTier::UltraLow { 24 } else { 36 },
+        "sliceCacheMaxMb": if tier == PresetTier::UltraLow { 256 } else { 512 }
+    }))
+    .unwrap_or_else(|_| "{}".into());
+    write_backed_up_config(
+        &crp_engine_path,
+        "mc_crpengine_json",
+        "mc_crpengine",
+        &crp_engine_json,
+        paths,
+        backup_state,
+    )?;
     write_backed_up_config(
         &crp_config_path,
         "mc_crppackoptimizer_json",
@@ -1041,6 +1073,7 @@ const PRESET_BACKUP_KEYS: &[&str] = &[
     "mc_sodium_extra_options",
     "mc_moreculling_toml",
     "mc_modernfix_props",
+    "mc_crpengine_json",
     "mc_crppackoptimizer_json",
     "mc_dynamic_fps_json",
     "mc_lithium_props",
@@ -1102,6 +1135,7 @@ mod tests {
             hwid: "a".repeat(64),
             device_name: "TEST-PC (Desktop)".into(),
             is_laptop: false,
+            storage_kind: crate::system::StorageKind::Ssd,
             linux_diag: None,
         }
     }

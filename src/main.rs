@@ -9,6 +9,13 @@ fn main() -> eframe::Result<()> {
         crp_optimizer::system::drivers::run_detached_driver_job(std::path::Path::new(&args[2]));
         return Ok(());
     }
+    if args.len() >= 3 && args[1] == "--verify-test-profile" {
+        if let Err(err) = run_test_profile_apply_rollback(std::path::Path::new(&args[2])) {
+            eprintln!("TEST_PROFILE_VERIFY_FAILED: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     env_logger::init();
     acquire_single_instance_mutex();
@@ -208,3 +215,111 @@ fn acquire_single_instance_mutex() {
 
 #[cfg(not(windows))]
 fn acquire_single_instance_mutex() {}
+
+fn run_test_profile_apply_rollback(root: &std::path::Path) -> Result<(), String> {
+    use crp_optimizer::backup::BackupState;
+    use crp_optimizer::minecraft::instances::register_crpoptimizer_instance;
+    use crp_optimizer::minecraft::java::{build_jvm_args_for_profile, compute_recommended_ram_mb, GcMode};
+    use crp_optimizer::minecraft::launchers::LauncherKind;
+    use crp_optimizer::minecraft::mods::{default_curated_mods, sync_curated_mods};
+    use crp_optimizer::minecraft::presets::{
+        apply_minecraft_presets_for_system, recommended_preset_for_system,
+    };
+    use crp_optimizer::paths::AppPaths;
+    use crp_optimizer::system::SystemInfo;
+    use crp_optimizer::tweaks::{apply_all_recommended, full_revert_with_receipt};
+
+    let paths = AppPaths::from_root(root.join("optimizer-state"));
+    paths.ensure_dirs().map_err(|e| e.to_string())?;
+    let mc_dir = root.join("mc-profile");
+    std::fs::create_dir_all(&mc_dir).map_err(|e| e.to_string())?;
+    let options_path = mc_dir.join("options.txt");
+    std::fs::write(&options_path, "renderDistance:12\nkey_key.jump:key.keyboard.space\n")
+        .map_err(|e| e.to_string())?;
+    let profiles_path = mc_dir.join("launcher_profiles.json");
+    std::fs::write(&profiles_path, r#"{"profiles":{"latest":{"name":"Latest"}}}"#)
+        .map_err(|e| e.to_string())?;
+
+    let sys = SystemInfo::detect();
+    let rec_ram = compute_recommended_ram_mb(sys.total_ram_mb);
+    let jvm_args = build_jvm_args_for_profile(
+        rec_ram,
+        GcMode::G1Gc,
+        sys.total_ram_mb,
+        sys.logical_cores,
+        sys.storage_kind,
+    );
+    let tier = recommended_preset_for_system(&sys);
+
+    let mut state = BackupState::load(&paths.backup_state_file).map_err(|e| e.to_string())?;
+    let (applied_tweaks, tweak_errs) = apply_all_recommended(&sys, &mut state);
+    if !tweak_errs.is_empty() {
+        return Err(format!("apply_all_recommended errors: {:?}", tweak_errs));
+    }
+
+    register_crpoptimizer_instance(
+        LauncherKind::Official,
+        &mc_dir,
+        std::path::Path::new(""),
+        rec_ram,
+        &jvm_args,
+        None,
+        &paths,
+        &mut state,
+    )?;
+
+    let only_engine: Vec<_> = default_curated_mods()
+        .into_iter()
+        .filter(|m| m.slug == "crpengine")
+        .collect();
+    let mod_rep = sync_curated_mods(&mc_dir, &only_engine).map_err(|e| e.to_string())?;
+    if !mod_rep.errors.is_empty() {
+        return Err(format!("sync_curated_mods errors: {:?}", mod_rep.errors));
+    }
+
+    apply_minecraft_presets_for_system(
+        &mc_dir,
+        tier,
+        sys.total_ram_mb,
+        sys.logical_cores,
+        &paths,
+        &mut state,
+    )
+    .map_err(|e| e.to_string())?;
+    state.save(&paths.backup_state_file).map_err(|e| e.to_string())?;
+
+    if !mc_dir.join("mods/crpengine-1.0.0+mc26.3.jar").is_file() {
+        return Err("crpengine-1.0.0+mc26.3.jar missing after apply".into());
+    }
+    if !mc_dir.join("config/crpengine.json").is_file() {
+        return Err("config/crpengine.json missing after apply".into());
+    }
+
+    let (receipt, receipt_path) =
+        full_revert_with_receipt(&mut state, &paths).map_err(|e| e.to_string())?;
+    if !receipt.verify_digest() || receipt.error_count != 0 {
+        return Err("Restore receipt verification failed".into());
+    }
+    let restored_options = std::fs::read_to_string(&options_path).map_err(|e| e.to_string())?;
+    if restored_options != "renderDistance:12\nkey_key.jump:key.keyboard.space\n" {
+        return Err(format!("options.txt mismatch after rollback: {restored_options}"));
+    }
+    if mc_dir.join("config/crpengine.json").exists() {
+        return Err("config/crpengine.json still exists after rollback".into());
+    }
+
+    println!(
+        "TEST_PROFILE_VERIFY_OK: cpu='{}' cores={} ram_mb={} storage={:?} gpu='{}' applied_tweaks={} restored_tweaks={} restored_files={} receipt='{}' sha256='{}'",
+        sys.cpu_model,
+        sys.logical_cores,
+        sys.total_ram_mb,
+        sys.storage_kind,
+        sys.gpu_model,
+        applied_tweaks,
+        receipt.restored_tweaks,
+        receipt.restored_files,
+        receipt_path.display(),
+        receipt.receipt_sha256
+    );
+    Ok(())
+}

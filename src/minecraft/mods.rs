@@ -18,6 +18,7 @@ pub const TARGET_FABRIC_LOADER: &str = "0.20.1";
 
 /// Mods explicitly forbidden from installation due to known rendering/stability conflicts.
 pub const BLOCKED_MOD_SLUGS: &[&str] = &[
+    "crppackoptimizer",
     "immediatelyfast",
     "immediately-fast",
     "entityculling",
@@ -93,14 +94,14 @@ pub fn curated_mods_for_ultra_low(ultra_low: bool) -> Vec<CuratedMod> {
 pub fn default_curated_mods() -> Vec<CuratedMod> {
     vec![
         CuratedMod {
-            slug: "crppackoptimizer".into(),
-            display_name: "CRP Pack Optimizer".into(),
-            version_label: "1.4.10".into(),
-            description_ro: "Mod oficial Cartier RP pentru încărcare rapidă a texturilor, optimizări GL 4.0 și randare adaptivă pe sisteme slabe.".into(),
-            filename: "crppackoptimizer-1.4.10.jar".into(),
-            download_url: "https://github.com/VgamerV3/crppackoptimizer/releases/download/v1.4.10/crppackoptimizer-1.4.10.jar".into(),
-            sha256: "99182ab01319077a36c185449c3762cd4bb6616379965392bffd76531ccc6046".into(),
-            sha512: "6c4a88892c9afd7e4f3f9c904a539ae68402cc99cda1253169c79c64c97264f43fb75d4d0e63939e1e5869a45f3f325003810cf972ebb0da40e8f1d310cac8f4".into(),
+            slug: "crpengine".into(),
+            display_name: "Cartier RP Engine".into(),
+            version_label: "1.0.0+mc26.3".into(),
+            description_ro: "Motor clean-room oficial Cartier RP (ro.cartierrp.engine): citire ZIP zero-copy, cache SHA-256, atlas streaming, internare modele, compilator shader adaptiv și keepalive Netty.".into(),
+            filename: "crpengine-1.0.0+mc26.3.jar".into(),
+            download_url: "https://github.com/VgamerV3/crpengine/releases/download/v1.0.0/crpengine-1.0.0+mc26.3.jar".into(),
+            sha256: "7598833dd9eaa4b08ea1a70be598e1ee8fe947dad5b8e07f858746844e89bd0f".into(),
+            sha512: "b15336aad6eed4c4ff8252aa912b70a21695f2053025c3960efadecb65c5c30b25b9d1cdb15548d0824929f5a913f9566897006b999cd07b9a0703c419b90327".into(),
             optional_low_ram: false,
             enabled: true,
         },
@@ -428,6 +429,7 @@ pub const MANAGED_MODS_MANIFEST: &str = ".crp-managed-mods.json";
 /// Filename prefixes for every mod currently or previously managed by CRP-Optimizer.
 /// Unrelated user-installed jars are never touched during sync.
 pub const KNOWN_MANAGED_JAR_PREFIXES: &[&str] = &[
+    "crpengine-",
     "crppackoptimizer-",
     "fastboot26-",
     "fabric-api-",
@@ -576,6 +578,7 @@ pub struct ModInstallReport {
 
 fn managed_prefixes_for_slug(slug: &str) -> &'static [&'static str] {
     match slug {
+        "crpengine" => &["crpengine-", "crppackoptimizer-"],
         "crppackoptimizer" => &["crppackoptimizer-"],
         "fastboot26" => &["fastboot26-"],
         "fabric-api" => &["fabric-api-"],
@@ -805,6 +808,35 @@ pub fn sync_curated_mods(
             }
         }
 
+        if let Some(local_bytes) = find_verified_local_mod_bytes(m) {
+            let tmp_path = mods_dir.join(format!("{}.tmp", safe_name));
+            let write_res = fs::write(&tmp_path, &local_bytes).and_then(|()| {
+                if target_path.exists() {
+                    fs::remove_file(&target_path)?;
+                }
+                fs::rename(&tmp_path, &target_path)
+            });
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                report.errors.push(format!("{}: {}", m.display_name, e));
+                failed_slugs.insert(m.slug.to_ascii_lowercase());
+            } else {
+                remove_superseded_managed_jars(&mods_dir, &m.slug, &safe_name);
+                let label = format!("{} ({})", m.display_name, safe_name);
+                if update_names.contains(&m.display_name) {
+                    report.updated.push(label);
+                } else {
+                    report.added.push(label);
+                }
+                managed_entries.push(ManagedModEntry {
+                    slug: m.slug.clone(),
+                    filename: safe_name,
+                    sha256: m.sha256.clone(),
+                });
+            }
+            continue;
+        }
+
         match client.get(&m.download_url).send() {
             Ok(resp) if resp.status().is_success() => match resp.bytes() {
                 Ok(bytes) => {
@@ -828,7 +860,7 @@ pub fn sync_curated_mods(
                     let tmp_path = mods_dir.join(format!("{}.tmp", safe_name));
                     let write_res = fs::write(&tmp_path, &bytes).and_then(|()| {
                         if target_path.exists() {
-                            let _ = fs::remove_file(&target_path);
+                            fs::remove_file(&target_path)?;
                         }
                         fs::rename(&tmp_path, &target_path)
                     });
@@ -947,6 +979,41 @@ fn remove_superseded_managed_jars(mods_dir: &Path, slug: &str, keep_filename: &s
     }
 }
 
+fn find_verified_local_mod_bytes(m: &CuratedMod) -> Option<Vec<u8>> {
+    if m.slug != "crpengine" {
+        return None;
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(env_path) = std::env::var("CRP_ENGINE_LOCAL_JAR") {
+        if !env_path.trim().is_empty() {
+            candidates.push(std::path::PathBuf::from(env_path));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(&m.filename));
+            candidates.push(dir.join("mods").join(&m.filename));
+        }
+    }
+    candidates.push(std::path::PathBuf::from(format!(
+        "/home/vgamerv/CartierWorkspaces/Sources/crpengine/build/libs/{}",
+        m.filename
+    )));
+
+    for candidate in candidates {
+        if let Ok(bytes) = fs::read(&candidate) {
+            if bytes.len() >= 4
+                && &bytes[..4] == b"PK\x03\x04"
+                && verify_sha256_bytes(&bytes, &m.sha256).is_ok()
+                && verify_sha512_bytes(&bytes, &m.sha512).is_ok()
+            {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
 fn sanitize_jar_filename(raw: &str) -> Result<String, ModInstallError> {
     if raw.is_empty()
         || raw.contains("..")
@@ -977,12 +1044,12 @@ mod tests {
         assert!(mods.iter().all(|m| m.slug != "c2me-fabric"));
         assert!(mods.iter().all(|m| m.slug != "placeholder-api"));
         assert!(mods.iter().all(|m| m.slug != "ixeris"));
-        let crp = mods.iter().find(|m| m.slug == "crppackoptimizer").unwrap();
-        assert_eq!(crp.version_label, "1.4.10");
-        assert_eq!(crp.filename, "crppackoptimizer-1.4.10.jar");
+        let crp = mods.iter().find(|m| m.slug == "crpengine").unwrap();
+        assert_eq!(crp.version_label, "1.0.0+mc26.3");
+        assert_eq!(crp.filename, "crpengine-1.0.0+mc26.3.jar");
         assert_eq!(
             crp.sha256,
-            "99182ab01319077a36c185449c3762cd4bb6616379965392bffd76531ccc6046"
+            "7598833dd9eaa4b08ea1a70be598e1ee8fe947dad5b8e07f858746844e89bd0f"
         );
         let fb = mods.iter().find(|m| m.slug == "fastboot26").unwrap();
         assert_eq!(fb.version_label, "1.0.4");
@@ -1036,7 +1103,7 @@ mod tests {
             assert!(!m.enabled, "{} should be disabled on <= 4.5 GB", dropped);
         }
         for kept in [
-            "crppackoptimizer",
+            "crpengine",
             "fastboot26",
             "cloth-config",
             "fabric-api",
@@ -1055,7 +1122,7 @@ mod tests {
     fn remove_superseded_managed_jars_keeps_current_and_unrelated_mods() {
         let dir = tempfile::tempdir().unwrap();
         let old_crp = dir.path().join("crppackoptimizer-1.4.0.jar");
-        let new_crp = dir.path().join("crppackoptimizer-1.4.8.jar");
+        let new_crp = dir.path().join("crpengine-1.0.0+mc26.3.jar");
         let old_fb = dir.path().join("fastboot26-1.0.0.jar");
         let new_fb = dir.path().join("fastboot26-1.0.4.jar");
         let other = dir.path().join("sodium-fabric.jar");
@@ -1065,7 +1132,7 @@ mod tests {
         fs::write(&new_fb, b"new_fb").unwrap();
         fs::write(&other, b"other").unwrap();
 
-        remove_superseded_managed_jars(dir.path(), "crppackoptimizer", "crppackoptimizer-1.4.8.jar");
+        remove_superseded_managed_jars(dir.path(), "crpengine", "crpengine-1.0.0+mc26.3.jar");
         remove_superseded_managed_jars(dir.path(), "fastboot26", "fastboot26-1.0.4.jar");
         assert!(!old_crp.exists());
         assert!(new_crp.exists());
@@ -1117,7 +1184,7 @@ mod tests {
         let status = inspect_instance_mod_sync(dir.path(), &desired);
         assert!(status.instance_exists);
         assert!(status.needs_sync());
-        assert!(status.to_update.iter().any(|n| n == "CRP Pack Optimizer"));
+        assert!(status.to_update.iter().any(|n| n == "Cartier RP Engine"));
         assert!(status.to_add.iter().any(|n| n == "Sodium"));
         assert!(status.to_remove.iter().any(|n| n == "crppackoptimizer-1.4.0.jar"));
         assert!(status.to_remove.iter().any(|n| n == "c2me-fabric-0.3.0.jar"));
@@ -1144,5 +1211,26 @@ mod tests {
         manifest.save(&mods_dir).unwrap();
         let loaded = ManagedModsManifest::load(&mods_dir);
         assert_eq!(loaded, manifest);
+    }
+
+    #[test]
+    fn sync_curated_mods_installs_verified_crpengine_and_removes_legacy_packopt() {
+        let built = Path::new("/home/vgamerv/CartierWorkspaces/Sources/crpengine/build/libs/crpengine-1.0.0+mc26.3.jar");
+        if !built.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mods_dir = dir.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("crppackoptimizer-1.4.10.jar"), b"legacy").unwrap();
+
+        let only_engine: Vec<CuratedMod> = default_curated_mods()
+            .into_iter()
+            .filter(|m| m.slug == "crpengine")
+            .collect();
+        let report = sync_curated_mods(dir.path(), &only_engine).unwrap();
+        assert!(report.errors.is_empty(), "Unexpected errors: {:?}", report.errors);
+        assert!(mods_dir.join("crpengine-1.0.0+mc26.3.jar").is_file());
+        assert!(!mods_dir.join("crppackoptimizer-1.4.10.jar").exists());
     }
 }

@@ -997,6 +997,7 @@ mod tests {
             hwid: "a".repeat(64),
             device_name: "TEST-PC (Desktop)".into(),
             is_laptop: false,
+            storage_kind: crate::system::StorageKind::Ssd,
             linux_diag: None,
         }
     }
