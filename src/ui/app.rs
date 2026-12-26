@@ -71,10 +71,9 @@ use crate::ui::world_preview::{
     PreviewSource,
 };
 use crate::updater::{
-    check_for_updates, download_verify_and_stage_update, UpdateInfo,
+    check_for_updates, download_verify_and_apply_update, install_kind_label, UpdateApplyResult,
+    UpdateInfo,
 };
-#[cfg(not(target_os = "linux"))]
-use crate::updater::launch_windows_installer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -214,7 +213,7 @@ enum BgEvent {
         result: Result<Option<UpdateInfo>, String>,
         manual: bool,
     },
-    UpdateReadyToInstall(Result<PathBuf, String>),
+    UpdateReadyToInstall(Result<UpdateApplyResult, String>),
 }
 
 pub struct OptimizerApp {
@@ -1114,78 +1113,21 @@ impl OptimizerApp {
                 BgEvent::UpdateReadyToInstall(res) => {
                     self.busy_label = None;
                     match res {
-                        Ok(staged_installer) => {
-                            #[cfg(windows)]
-                            {
-                                match launch_windows_installer(&staged_installer) {
-                                    Ok(()) => {
-                                        self.push_status(
-                                            "Actualizarea a fost verificată SHA-256. Installer-ul pornește...",
-                                        );
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    }
-                                    Err(e) => {
-                                        self.push_status(format!(
-                                            "Eroare la pornirea actualizării: {}",
-                                            e
-                                        ))
-                                    }
-                                }
-                            }
-                            #[cfg(target_os = "linux")]
-                            {
-                                use crate::updater::{
-                                    apply_appimage_atomic_update, detect_linux_install_kind,
-                                    LinuxInstallKind,
-                                };
-                                match detect_linux_install_kind() {
-                                    LinuxInstallKind::AppImage(target_path) => {
-                                        match apply_appimage_atomic_update(
-                                            &staged_installer,
-                                            &target_path,
-                                        ) {
-                                            Ok(()) => {
-                                                self.push_status(
-                                                    "Actualizarea AppImage a fost verificată SHA-256 și aplicată atomic! Repornește aplicația pentru noua versiune.",
-                                                );
-                                                self.available_update = None;
-                                            }
-                                            Err(e) => self.push_status(format!(
-                                                "Eroare la înlocuirea AppImage: {}",
-                                                e
-                                            )),
-                                        }
-                                    }
-                                    LinuxInstallKind::Deb => {
-                                        let _ = open::that(
-                                            self.available_update
-                                                .as_ref()
-                                                .map(|u| u.release_url.as_str())
-                                                .unwrap_or(crate::updater::RELEASES_FALLBACK_HTML_URL),
-                                        );
-                                        self.push_status(format!(
-                                            "Pachetul .deb verificat SHA-256 a fost salvat în: {}. Instalează-l cu 'sudo apt install ./{}' (nu rulăm sudo automat).",
-                                            staged_installer.display(),
-                                            staged_installer
-                                                .file_name()
-                                                .and_then(|n| n.to_str())
-                                                .unwrap_or("CRP-Optimizer-linux-x64.deb")
-                                        ));
-                                    }
-                                    LinuxInstallKind::Tarball => {
-                                        self.push_status(format!(
-                                            "Arhiva .tar.gz verificată SHA-256 a fost salvată în: {}",
-                                            staged_installer.display()
-                                        ));
-                                        if let Some(parent) = staged_installer.parent() {
-                                            let _ = open::that(parent);
-                                        }
-                                    }
-                                }
-                            }
-                            #[cfg(not(any(windows, target_os = "linux")))]
-                            {
-                                let _ = launch_windows_installer(&staged_installer);
+                        Ok(UpdateApplyResult::Relaunching) => {
+                            self.push_status(
+                                "Actualizarea a fost verificată SHA-256 și aplicată. Aplicația repornește...",
+                            );
+                            self.available_update = None;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Ok(UpdateApplyResult::AppliedManualRestart(msg)) => {
+                            self.push_status(msg);
+                            self.available_update = None;
+                        }
+                        Ok(UpdateApplyResult::ManualActionRequired { message, open_dir }) => {
+                            self.push_status(message);
+                            if let Some(dir) = open_dir {
+                                let _ = open::that(dir);
                             }
                         }
                         Err(err) => self.push_status(format!("Actualizare eșuată: {}", err)),
@@ -1206,6 +1148,38 @@ impl OptimizerApp {
             }
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+    }
+
+    fn trigger_update_check(&mut self, manual: bool, ctx: &egui::Context) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        self.busy_label = Some("Se verifică ultimele versiuni pe GitHub...".into());
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = check_for_updates().map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::UpdateChecked {
+                result: res,
+                manual,
+            });
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn trigger_download_and_apply_update(&mut self, upd: UpdateInfo, ctx: &egui::Context) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        self.busy_label = Some("Se descarcă și verifică SHA-256 actualizarea...".into());
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let egui_ctx = ctx.clone();
+        thread::spawn(move || {
+            let res = download_verify_and_apply_update(&upd, &paths).map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::UpdateReadyToInstall(res));
+            egui_ctx.request_repaint();
+        });
     }
 
     fn bring_window_to_foreground(ctx: &egui::Context) {
@@ -2401,16 +2375,29 @@ impl OptimizerApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let busy = self.busy_label.is_some();
                         if let Some(upd) = self.available_update.clone() {
-                            if pixel_button(
-                                ui,
-                                &format!("Actualizare {}", upd.latest_version),
-                                PixelBtnKind::Primary,
-                            )
-                            .clicked()
+                            if ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    pixel_button(
+                                        ui,
+                                        &format!("Actualizează {}", upd.latest_version),
+                                        PixelBtnKind::Primary,
+                                    )
+                                })
+                                .inner
+                                .clicked()
                             {
-                                self.active_tab = NavTab::Settings;
+                                self.trigger_download_and_apply_update(upd, ctx);
                             }
+                        } else if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                pixel_button(ui, "Verifică actualizări", PixelBtnKind::Stone)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.trigger_update_check(true, ctx);
                         }
 
                         if has_anything_to_revert
@@ -4854,11 +4841,16 @@ impl OptimizerApp {
                     display_text("Actualizări aplicație (GitHub Releases)", 16.0).color(VIOLET_2),
                 );
                 ui.label(
-                    RichText::new(format!("Versiune curentă: v{}", env!("CARGO_PKG_VERSION")))
-                        .color(INK_2),
+                    RichText::new(format!(
+                        "Versiune curentă: v{} | Mod instalare: {}",
+                        env!("CARGO_PKG_VERSION"),
+                        install_kind_label()
+                    ))
+                    .color(INK_2),
                 );
                 ui.add_space(6.0);
 
+                let busy = self.busy_label.is_some();
                 if let Some(upd) = self.available_update.clone() {
                     ui.label(
                         RichText::new(format!(
@@ -4870,7 +4862,6 @@ impl OptimizerApp {
                     );
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        let busy = self.busy_label.is_some();
                         if ui
                             .add_enabled_ui(!busy, |ui| {
                                 pixel_button(
@@ -4882,18 +4873,16 @@ impl OptimizerApp {
                             .inner
                             .clicked()
                         {
-                            self.busy_label =
-                                Some("Se descarcă și verifică SHA-256 actualizarea...".into());
-                            let paths = self.paths.clone();
-                            let tx = self.tx.clone();
-                            let upd_dl = upd.clone();
-                            let egui_ctx = ui.ctx().clone();
-                            thread::spawn(move || {
-                                let res = download_verify_and_stage_update(&upd_dl, &paths)
-                                    .map_err(|e| e.to_string());
-                                let _ = tx.send(BgEvent::UpdateReadyToInstall(res));
-                                egui_ctx.request_repaint();
-                            });
+                            self.trigger_download_and_apply_update(upd.clone(), ui.ctx());
+                        }
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                pixel_button(ui, "Verifică actualizări acum", PixelBtnKind::Stone)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.trigger_update_check(true, ui.ctx());
                         }
                         if pixel_button(ui, "Deschide pagina Release", PixelBtnKind::Stone)
                             .clicked()
@@ -4902,28 +4891,14 @@ impl OptimizerApp {
                             let _ = open::that(&upd.release_url);
                         }
                     });
-                } else {
-                    let busy = self.busy_label.is_some();
-                    if ui
-                        .add_enabled_ui(!busy, |ui| {
-                            pixel_button(ui, "Verifică actualizări acum", PixelBtnKind::Stone)
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        self.busy_label =
-                            Some("Se verifică ultimele versiuni pe GitHub...".into());
-                        let tx = self.tx.clone();
-                        let egui_ctx = ui.ctx().clone();
-                        thread::spawn(move || {
-                            let res = check_for_updates().map_err(|e| e.to_string());
-                            let _ = tx.send(BgEvent::UpdateChecked {
-                                result: res,
-                                manual: true,
-                            });
-                            egui_ctx.request_repaint();
-                        });
-                    }
+                } else if ui
+                    .add_enabled_ui(!busy, |ui| {
+                        pixel_button(ui, "Verifică actualizări acum", PixelBtnKind::Stone)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.trigger_update_check(true, ui.ctx());
                 }
             });
 

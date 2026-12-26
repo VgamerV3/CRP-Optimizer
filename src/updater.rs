@@ -27,20 +27,52 @@ pub enum LinuxInstallKind {
     Tarball,
 }
 
-pub fn detect_linux_install_kind() -> LinuxInstallKind {
-    if let Some(appimage) = std::env::var_os("APPIMAGE") {
-        let path = PathBuf::from(appimage);
-        if path.is_file() {
-            return LinuxInstallKind::AppImage(path);
+pub fn detect_linux_install_kind_from(
+    appimage_env: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> LinuxInstallKind {
+    if let Some(appimage) = appimage_env {
+        if appimage.is_file() {
+            return LinuxInstallKind::AppImage(appimage.to_path_buf());
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = current_exe {
         let s = exe.to_string_lossy();
         if s.starts_with("/usr/bin/") || s.starts_with("/usr/local/bin/") {
             return LinuxInstallKind::Deb;
         }
     }
     LinuxInstallKind::Tarball
+}
+
+pub fn detect_linux_install_kind() -> LinuxInstallKind {
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    detect_linux_install_kind_from(appimage.as_deref(), exe.as_deref())
+}
+
+pub fn install_kind_label() -> &'static str {
+    if cfg!(windows) {
+        "Windows Setup (.exe)"
+    } else if cfg!(target_os = "linux") {
+        match detect_linux_install_kind() {
+            LinuxInstallKind::AppImage(_) => "Linux AppImage",
+            LinuxInstallKind::Deb => "Linux .deb",
+            LinuxInstallKind::Tarball => "Linux .tar.gz",
+        }
+    } else {
+        "Desktop"
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateApplyResult {
+    Relaunching,
+    AppliedManualRestart(String),
+    ManualActionRequired {
+        message: String,
+        open_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -316,6 +348,287 @@ pub fn apply_appimage_atomic_update(
     Err(UpdateError::Io("Actualizarea AppImage este disponibila doar pe Linux.".into()))
 }
 
+#[cfg(target_os = "linux")]
+const MAX_TARBALL_BIN_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Extracts the `crp-optimizer` ELF binary from a SHA-256 verified `.tar.gz` archive
+/// and atomically replaces `target_exe` with mode `0755`.
+#[cfg(target_os = "linux")]
+pub fn apply_tarball_atomic_update(
+    staged_tarball: &Path,
+    target_exe: &Path,
+) -> Result<(), UpdateError> {
+    use std::ffi::OsStr;
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Component;
+
+    let file = fs::File::open(staged_tarball).map_err(|e| UpdateError::Io(e.to_string()))?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(gz);
+
+    let mut extracted_bytes: Option<Vec<u8>> = None;
+    let entries = archive
+        .entries()
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| UpdateError::Io(e.to_string()))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path().map_err(|e| UpdateError::Io(e.to_string()))?;
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return Err(UpdateError::Io(
+                "Arhiva contine o cale nesigura si a fost respinsa.".into(),
+            ));
+        }
+        if path.file_name() == Some(OsStr::new("crp-optimizer")) {
+            let entry_size = entry.size();
+            if entry_size == 0 || entry_size > MAX_TARBALL_BIN_BYTES {
+                return Err(UpdateError::Io(
+                    "Dimensiunea binarului din arhiva este invalida.".into(),
+                ));
+            }
+            let mut buf = Vec::with_capacity(entry_size.min(MAX_TARBALL_BIN_BYTES) as usize);
+            entry
+                .by_ref()
+                .take(MAX_TARBALL_BIN_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| UpdateError::Io(e.to_string()))?;
+            if buf.len() as u64 > MAX_TARBALL_BIN_BYTES {
+                return Err(UpdateError::Io(
+                    "Binarul extras depaseste limita maxima admisa.".into(),
+                ));
+            }
+            extracted_bytes = Some(buf);
+            break;
+        }
+    }
+
+    let bin_bytes = extracted_bytes.ok_or_else(|| {
+        UpdateError::Io("Arhiva .tar.gz nu contine executabilul crp-optimizer.".into())
+    })?;
+    if bin_bytes.len() < 4 || &bin_bytes[..4] != b"\x7fELF" {
+        return Err(UpdateError::Io(
+            "Fisierul crp-optimizer din arhiva nu este un executabil ELF valid.".into(),
+        ));
+    }
+
+    let parent = target_exe
+        .parent()
+        .ok_or_else(|| UpdateError::Io("Cale executabil invalida.".into()))?;
+    let tmp_next = parent.join(".crp-optimizer.crp.new");
+
+    if let Err(e) = fs::write(&tmp_next, &bin_bytes) {
+        let _ = fs::remove_file(&tmp_next);
+        return Err(UpdateError::Io(e.to_string()));
+    }
+    if let Err(e) = fs::set_permissions(&tmp_next, fs::Permissions::from_mode(0o755)) {
+        let _ = fs::remove_file(&tmp_next);
+        return Err(UpdateError::Io(e.to_string()));
+    }
+    if let Err(e) = fs::rename(&tmp_next, target_exe) {
+        let _ = fs::remove_file(&tmp_next);
+        return Err(UpdateError::Io(e.to_string()));
+    }
+    let _ = fs::remove_file(staged_tarball);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn apply_tarball_atomic_update(
+    _staged_tarball: &Path,
+    _target_exe: &Path,
+) -> Result<(), UpdateError> {
+    Err(UpdateError::Io(
+        "Actualizarea .tar.gz este disponibila doar pe Linux.".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn relaunch_linux_binary(binary_path: &Path) -> Result<(), UpdateError> {
+    use std::process::Command;
+
+    Command::new(binary_path)
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("ARGV0")
+        .env_remove("OWD")
+        .spawn()
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn command_exists_in_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(name);
+        candidate.is_file()
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub enum DebApplyOutcome {
+    InstalledAndRelaunched,
+    InstalledRestartManual,
+    StagedManual { staged_path: PathBuf, reason: String },
+}
+
+#[cfg(target_os = "linux")]
+pub fn apply_deb_update(staged_deb: &Path) -> DebApplyOutcome {
+    use std::process::Command;
+
+    let abs_path = fs::canonicalize(staged_deb).unwrap_or_else(|_| staged_deb.to_path_buf());
+    if command_exists_in_path("pkexec") && command_exists_in_path("apt-get") {
+        let status = Command::new("pkexec")
+            .args(["apt-get", "install", "-y"])
+            .arg(&abs_path)
+            .status();
+        match status {
+            Ok(st) if st.success() => {
+                let _ = fs::remove_file(&abs_path);
+                let relaunch_target = if Path::new("/usr/bin/crp-optimizer").is_file() {
+                    Path::new("/usr/bin/crp-optimizer")
+                } else {
+                    Path::new("/usr/local/bin/crp-optimizer")
+                };
+                if relaunch_linux_binary(relaunch_target).is_ok() {
+                    return DebApplyOutcome::InstalledAndRelaunched;
+                }
+                return DebApplyOutcome::InstalledRestartManual;
+            }
+            Ok(st) => {
+                return DebApplyOutcome::StagedManual {
+                    staged_path: abs_path,
+                    reason: format!(
+                        "Instalarea .deb a fost anulata sau a esuat (cod {}).",
+                        st.code().map(|c| c.to_string()).unwrap_or_else(|| "necunoscut".into())
+                    ),
+                };
+            }
+            Err(e) => {
+                return DebApplyOutcome::StagedManual {
+                    staged_path: abs_path,
+                    reason: format!("Nu s-a putut porni pkexec: {}", e),
+                };
+            }
+        }
+    }
+
+    let _ = open::that(&abs_path);
+    DebApplyOutcome::StagedManual {
+        staged_path: abs_path,
+        reason: "pkexec sau apt-get nu au fost gasite in PATH.".into(),
+    }
+}
+
+pub fn download_verify_and_apply_update(
+    info: &UpdateInfo,
+    paths: &AppPaths,
+) -> Result<UpdateApplyResult, UpdateError> {
+    let staged = download_verify_and_stage_update(info, paths)?;
+
+    #[cfg(windows)]
+    {
+        launch_windows_installer(&staged)?;
+        return Ok(UpdateApplyResult::Relaunching);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match detect_linux_install_kind() {
+            LinuxInstallKind::AppImage(target_path) => {
+                apply_appimage_atomic_update(&staged, &target_path)?;
+                if relaunch_linux_binary(&target_path).is_ok() {
+                    return Ok(UpdateApplyResult::Relaunching);
+                }
+                return Ok(UpdateApplyResult::AppliedManualRestart(
+                    "Actualizarea AppImage a fost verificata SHA-256 si aplicata atomic! Reporneste aplicatia pentru noua versiune.".into(),
+                ));
+            }
+            LinuxInstallKind::Tarball => {
+                let exe_opt = std::env::current_exe().ok();
+                if let Some(exe) = exe_opt {
+                    match apply_tarball_atomic_update(&staged, &exe) {
+                        Ok(()) => {
+                            if relaunch_linux_binary(&exe).is_ok() {
+                                return Ok(UpdateApplyResult::Relaunching);
+                            }
+                            return Ok(UpdateApplyResult::AppliedManualRestart(
+                                "Actualizarea .tar.gz a fost verificata SHA-256 si aplicata atomic! Reporneste aplicatia pentru noua versiune.".into(),
+                            ));
+                        }
+                        Err(e) => {
+                            let open_dir = staged.parent().map(Path::to_path_buf);
+                            return Ok(UpdateApplyResult::ManualActionRequired {
+                                message: format!(
+                                    "Arhiva .tar.gz verificata SHA-256 este salvata in {} (nu s-a putut inlocui binarul curent: {}).",
+                                    staged.display(),
+                                    e
+                                ),
+                                open_dir,
+                            });
+                        }
+                    }
+                }
+                let open_dir = staged.parent().map(Path::to_path_buf);
+                return Ok(UpdateApplyResult::ManualActionRequired {
+                    message: format!(
+                        "Arhiva .tar.gz verificata SHA-256 a fost salvata in: {}",
+                        staged.display()
+                    ),
+                    open_dir,
+                });
+            }
+            LinuxInstallKind::Deb => {
+                match apply_deb_update(&staged) {
+                    DebApplyOutcome::InstalledAndRelaunched => {
+                        return Ok(UpdateApplyResult::Relaunching);
+                    }
+                    DebApplyOutcome::InstalledRestartManual => {
+                        return Ok(UpdateApplyResult::AppliedManualRestart(
+                            "Pachetul .deb verificat SHA-256 a fost instalat! Reporneste aplicatia pentru noua versiune.".into(),
+                        ));
+                    }
+                    DebApplyOutcome::StagedManual { staged_path, reason } => {
+                        let open_dir = staged_path.parent().map(Path::to_path_buf);
+                        return Ok(UpdateApplyResult::ManualActionRequired {
+                            message: format!(
+                                "{} Pachetul .deb verificat SHA-256 este salvat in {}. Instaleaza manual cu: sudo apt install \"{}\"",
+                                reason,
+                                staged_path.display(),
+                                staged_path.display()
+                            ),
+                            open_dir,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let open_dir = staged.parent().map(Path::to_path_buf);
+        Ok(UpdateApplyResult::ManualActionRequired {
+            message: format!(
+                "Fisierul verificat SHA-256 a fost salvat in: {}",
+                staged.display()
+            ),
+            open_dir,
+        })
+    }
+}
+
 #[cfg(windows)]
 pub fn launch_windows_installer(installer_path: &Path) -> Result<(), UpdateError> {
     use std::process::Command;
@@ -430,5 +743,88 @@ mod tests {
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
         assert!(!staged.exists());
+    }
+
+    #[test]
+    fn detects_linux_install_kinds_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let appimage = dir.path().join("CRP-Optimizer-linux-x64.AppImage");
+        fs::write(&appimage, b"\x7fELF").unwrap();
+
+        assert_eq!(
+            detect_linux_install_kind_from(Some(&appimage), Some(Path::new("/usr/bin/crp-optimizer"))),
+            LinuxInstallKind::AppImage(appimage.clone())
+        );
+        assert_eq!(
+            detect_linux_install_kind_from(None, Some(Path::new("/usr/bin/crp-optimizer"))),
+            LinuxInstallKind::Deb
+        );
+        assert_eq!(
+            detect_linux_install_kind_from(None, Some(Path::new("/usr/local/bin/crp-optimizer"))),
+            LinuxInstallKind::Deb
+        );
+        assert_eq!(
+            detect_linux_install_kind_from(None, Some(Path::new("/home/user/bin/crp-optimizer"))),
+            LinuxInstallKind::Tarball
+        );
+        assert_eq!(
+            detect_linux_install_kind_from(Some(Path::new("/nonexistent/app.AppImage")), Some(Path::new("/home/user/bin/crp-optimizer"))),
+            LinuxInstallKind::Tarball
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tarball_atomic_update_extracts_elf_and_replaces_with_0755() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staged_tar = dir.path().join("CRP-Optimizer-linux-x64.tar.gz");
+        let target_exe = dir.path().join("crp-optimizer");
+        fs::write(&target_exe, b"\x7fELFold-bin").unwrap();
+
+        let tar_file = fs::File::create(&staged_tar).unwrap();
+        let enc = flate2::write::GzEncoder::new(tar_file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        let payload = b"\x7fELFnew-bin-payload";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "CRP-Optimizer-linux-x64/crp-optimizer", &payload[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        apply_tarball_atomic_update(&staged_tar, &target_exe).unwrap();
+        assert_eq!(fs::read(&target_exe).unwrap(), payload);
+        let mode = fs::metadata(&target_exe).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        assert!(!staged_tar.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tarball_atomic_update_rejects_non_elf_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged_tar = dir.path().join("CRP-Optimizer-linux-x64.tar.gz");
+        let target_exe = dir.path().join("crp-optimizer");
+        fs::write(&target_exe, b"\x7fELFold-keep").unwrap();
+
+        let tar_file = fs::File::create(&staged_tar).unwrap();
+        let enc = flate2::write::GzEncoder::new(tar_file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        let payload = b"not-an-elf-binary";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "CRP-Optimizer-linux-x64/crp-optimizer", &payload[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        assert!(apply_tarball_atomic_update(&staged_tar, &target_exe).is_err());
+        assert_eq!(fs::read(&target_exe).unwrap(), b"\x7fELFold-keep");
     }
 }
